@@ -128,9 +128,9 @@ final class MediaKitHostConfig {
       EngineOption('demuxer-max-bytes', (lowEnd ? 40 * 1024 * 1024 : 96 * 1024 * 1024).toString()),
       EngineOption('demuxer-max-back-bytes', (lowEnd ? 5 * 1024 * 1024 : 8 * 1024 * 1024).toString()),
       EngineOption('demuxer-donate-buffer', 'no'),
-      EngineOption('demuxer-readahead-secs', '8'),
+      EngineOption('demuxer-readahead-secs', '10'),
       EngineOption('cache-pause', 'yes'),
-      EngineOption('cache-pause-wait', '4'),
+      EngineOption('cache-pause-wait', '3'),
       EngineOption('demuxer-thread', 'yes'),
       EngineOption('framedrop', 'decoder+vo'),
 

@@ -7,6 +7,8 @@ import 'package:media_core/media_core.dart';
 import 'package:media_core_live/media_core_live.dart';
 import 'package:media_core_media_kit/media_core_media_kit.dart' show kMediaKitCustomInputKey, MediaKitPlayerAdapter;
 import 'native/native_video_output.dart';
+import 'native/video_stall_probe.dart';
+import '../core/utils/core_log.dart';
 import '../services/settings/settings.dart';
 import 'core/playback_header_resolver.dart';
 import 'core/flv_legacy_hevc_relay.dart';
@@ -214,8 +216,9 @@ final class LivePlayerFacade {
 
     // Keep the line the viewer is on when the fresh list still has it: the
     // splice follows the room's timestamps, and another CDN of the same room
-    // carries the same content.
-    final lineIndex = lines.indexOf(url);
+    // carries the same content. When the current upstream repeatedly drops
+    // video GOPs (current.degraded), rotate to the next CDN line.
+    var activeLine = lines.indexOf(url);
 
     final headers = source.hasHeaders ? Map<String, String>.of(source.headers!.values) : const <String, String>{};
 
@@ -224,13 +227,32 @@ final class LivePlayerFacade {
         final relay = await FlvSpliceRelay.start(
           FlvLeasedSource(source.uri, refreshAt: refreshAt),
           renew: (current) async {
-            final available = (await renewUrls()).where((value) => value.trim().isNotEmpty).toList(growable: false);
+            final rawAvailable = (await renewUrls()).where((value) => value.trim().isNotEmpty).toList(growable: false);
+            final flvOnly = rawAvailable.where((value) {
+              final uri = Uri.tryParse(value);
+              return uri != null && uri.path.toLowerCase().endsWith('.flv');
+            }).toList(growable: false);
+            final available = flvOnly.isNotEmpty ? flvOnly : rawAvailable;
 
             if (available.isEmpty) {
               throw StateError('No renewed FLV source');
             }
 
-            final next = lineIndex >= 0 && lineIndex < available.length ? available[lineIndex] : available.first;
+            if (current.degraded && available.length > 1) {
+              final base = activeLine >= 0 && activeLine < available.length ? activeLine : 0;
+              var picked = (base + 1) % available.length;
+              for (var offset = 1; offset < available.length; offset++) {
+                final idx = (base + offset) % available.length;
+                final candidateHost = Uri.tryParse(available[idx])?.host;
+                if (candidateHost != null && candidateHost != current.url.host) {
+                  picked = idx;
+                  break;
+                }
+              }
+              activeLine = picked;
+            }
+
+            final next = activeLine >= 0 && activeLine < available.length ? available[activeLine] : available.first;
 
             return FlvLeasedSource(Uri.parse(next), refreshAt: refreshAtFor(next));
           },
@@ -501,6 +523,9 @@ final class LivePlayerFacade {
     // it takes the native surface over from the retired one.
     if (_controller.handle?.adapter case final MediaKitPlayerAdapter adapter) {
       NativeVideoOutput.instance.claim(adapter);
+      VideoStallProbe.instance.watch(adapter);
+    } else {
+      VideoStallProbe.instance.stop();
     }
 
     final handle = _controller.handle;
@@ -745,6 +770,7 @@ final class LivePlayerFacade {
   /// Stops playback and releases the player.
   Future<void> close() async {
     if (_disposed) return;
+    VideoStallProbe.instance.stop();
     await _controller.close();
     await _closeSourceRelays();
     _boundHandle = null;
@@ -977,6 +1003,9 @@ final class LivePlayerFacade {
   }
 
   void _bumpVideoKey() {
+    try {
+      CoreLog.i('[video-probe] video surface rebuilt (handle ${_controller.handle?.adapter.id ?? '-'})');
+    } catch (_) {}
     videoKey.add(ValueKey('video_${++_videoKeyGeneration}'));
   }
 
@@ -992,6 +1021,7 @@ final class LivePlayerFacade {
     if (_disposed) return;
 
     _disposed = true;
+    VideoStallProbe.instance.stop();
 
     await _closeSourceRelays();
 

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:media_core_media_kit/media_core_media_kit.dart';
+import 'package:pure_live/core/utils/core_log.dart';
 import 'package:pure_live/core/utils/hive_pref_util.dart';
 
 /// mpv drawn into a native Android SurfaceView instead of a Flutter texture.
@@ -62,6 +63,32 @@ class NativeVideoOutput {
 
   Future<void> _queue = Future<void>.value();
 
+  /// When each player was built, to log how long wiring it took.
+  final Expando<DateTime> _createdAt = Expando<DateTime>();
+
+  static void _log(String message) {
+    try {
+      CoreLog.i('[native-video] $message');
+    } catch (_) {}
+  }
+
+  static void _logWarn(String message) {
+    try {
+      CoreLog.w('[native-video] $message');
+    } catch (_) {}
+  }
+
+  /// One line on the surface's relation to [adapter], for diagnostics.
+  String describeFor(MediaKitPlayerAdapter adapter) {
+    if (!active) return 'off';
+    final String role = identical(_attachedTo, adapter)
+        ? 'attached'
+        : identical(owner.value, adapter)
+        ? 'owner-not-attached'
+        : 'other-player';
+    return '$role wid=${_attachedWid != 0 ? _attachedWid : _wid} surface=${_width}x$_height host=${_host != null}';
+  }
+
   /// media_kit's Android controller of each player whose `wid` listener is
   /// unhooked while the surface drives it.
   final Expando<Object> _unhooked = Expando<Object>();
@@ -86,8 +113,13 @@ class NativeVideoOutput {
   /// through [claim].
   void adapterCreated(MediaKitPlayerAdapter adapter) {
     if (!active) return;
+    _createdAt[adapter] = DateTime.now();
     final MediaKitPlayerAdapter? current = owner.value;
-    if (current != null && current.available && current != adapter) return;
+    if (current != null && current.available && current != adapter) {
+      _log('player ${adapter.id} created; ${current.id} still holds the surface, waiting for commit');
+      return;
+    }
+    _log('player ${adapter.id} created; takes the surface');
     owner.value = adapter;
     _sync();
   }
@@ -95,6 +127,7 @@ class NativeVideoOutput {
   /// [adapter] is the player the room now shows.
   void claim(MediaKitPlayerAdapter adapter) {
     if (!active || owner.value == adapter) return;
+    _log('player ${adapter.id} committed; takes the surface over from ${owner.value?.id}');
     owner.value = adapter;
     _sync();
   }
@@ -104,6 +137,7 @@ class NativeVideoOutput {
   // ---------------------------------------------------------------------------
 
   void _surfaceAvailable(Object host, int wid, int width, int height) {
+    _log('surface available wid=$wid ${width}x$height${_host != null && _host != host ? ' (replaces another host)' : ''}');
     _host = host;
     _wid = wid;
     _width = width;
@@ -113,6 +147,7 @@ class NativeVideoOutput {
 
   void _surfaceResized(Object host, int width, int height) {
     if (host != _host) return;
+    _log('surface resized ${width}x$height');
     _width = width;
     _height = height;
     _enqueue(() async {
@@ -125,6 +160,7 @@ class NativeVideoOutput {
   /// background). A newer host may already have taken over.
   void _surfaceGone(Object host) {
     if (host != _host) return;
+    _log('surface gone (wid=$_wid)');
     _host = null;
     _wid = 0;
     _sync();
@@ -136,7 +172,7 @@ class NativeVideoOutput {
 
   void _enqueue(Future<void> Function() step) {
     _queue = _queue.then((_) => step()).catchError((Object e) {
-      debugPrint('native video output: $e');
+      _logWarn('step failed: $e');
     });
   }
 
@@ -163,7 +199,14 @@ class NativeVideoOutput {
 
   Future<void> _attach(MediaKitPlayerAdapter adapter, int wid) async {
     final dynamic controller = await _textureController(adapter);
-    if (controller == null || !adapter.available || owner.value != adapter || _wid != wid) return;
+    if (controller == null || !adapter.available || owner.value != adapter || _wid != wid) {
+      _log('attach of ${adapter.id} skipped (controller=${controller != null} available=${adapter.available} '
+          'owner=${identical(owner.value, adapter)} widCurrent=${_wid == wid})');
+      return;
+    }
+    // Whether mpv already decodes video tells if the surface came in time: a
+    // switch mid-stream rebuilds the decoder, which then waits for a keyframe.
+    final String decodedWidth = await _get(adapter, 'video-params/w');
 
     // AndroidVideoController is not exported; its `wid` notifier and
     // `widListener` are public members, reached dynamically.
@@ -186,6 +229,11 @@ class NativeVideoOutput {
     _attachedTo = adapter;
     _attachedWid = wid;
     attached.value = adapter;
+    final DateTime? created = _createdAt[adapter];
+    _log('attached ${adapter.id} wid=$wid ${_width}x$_height '
+        '${created == null ? '' : '${DateTime.now().difference(created).inMilliseconds}ms after creation, '}'
+        'decoding before attach: ${decodedWidth.isEmpty ? 'no' : 'yes (width $decodedWidth)'}; '
+        'now vo=${await _get(adapter, 'current-vo')} hwdec=${await _get(adapter, 'hwdec-current')}');
   }
 
   /// Takes the surface away from [adapter].
@@ -194,6 +242,7 @@ class NativeVideoOutput {
   /// decoding makes mpv rebuild the decoder in software, and these writes are
   /// synchronous on the UI thread. With no video track the rest is instant.
   Future<void> _detach(MediaKitPlayerAdapter adapter, {required bool keepUnhooked}) async {
+    _log('detaching ${adapter.id} (keep texture unhooked: $keepUnhooked)');
     _videoOff[adapter.player] = true;
     await _set(adapter, 'vid', 'no');
     await _set(adapter, 'vo', 'null');
@@ -232,8 +281,16 @@ class NativeVideoOutput {
       final native = adapter.player.platform;
       if (native is NativePlayer) await native.setProperty(name, value);
     } catch (e) {
-      debugPrint('native video output: mpv rejected $name=$value: $e');
+      _logWarn('mpv rejected $name=$value: $e');
     }
+  }
+
+  Future<String> _get(MediaKitPlayerAdapter adapter, String name) async {
+    try {
+      final native = adapter.player.platform;
+      if (native is NativePlayer) return await native.getProperty(name, waitForInitialization: false);
+    } catch (_) {}
+    return '';
   }
 
   /// Re-arms media_kit's texture output for [adapter] if the surface left it

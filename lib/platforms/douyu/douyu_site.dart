@@ -189,16 +189,29 @@ class DouyuSite
   Future<List<LivePlayQuality>> getPlayQualites({required LiveRoom detail}) async {
     final roomId = detail.roomId;
     final playData = await _requestPlayData(roomId);
-    final cdns = parseCdnCodes(playData);
-    cdns.sort((a, b) {
-      if (a.startsWith("scdn") && !b.startsWith("scdn")) {
-        return 1;
-      } else if (!a.startsWith("scdn") && b.startsWith("scdn")) {
-        return -1;
-      }
-      return 0;
-    });
+    final cdns = prioritizeCdns(parseCdnCodes(playData));
     return parsePlayQualities(playData, cdns);
+  }
+
+  /// Stable priority ordering for Douyu CDNs: preserves platform-advertised
+  /// order within each tier while demoting Huawei (`hw*`) and shared fallback
+  /// (`scdn*`) edges that frequently drop video GOPs.
+  @visibleForTesting
+  static List<String> prioritizeCdns(List<String> cdns) {
+    final primary = <String>[];
+    final secondary = <String>[];
+    final fallback = <String>[];
+    for (final cdn in cdns) {
+      final normalized = cdn.trim().toLowerCase();
+      if (normalized.startsWith('scdn')) {
+        fallback.add(cdn);
+      } else if (normalized.startsWith('hw')) {
+        secondary.add(cdn);
+      } else {
+        primary.add(cdn);
+      }
+    }
+    return <String>[...primary, ...secondary, ...fallback];
   }
 
   /// Keeps Douyu's advertised `multirates` order. The numeric `rate` is an
