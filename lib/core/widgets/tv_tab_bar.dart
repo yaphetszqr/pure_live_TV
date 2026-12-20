@@ -50,10 +50,32 @@ class TvTabItemData {
   }
 }
 
+/// A standalone action pill placed alongside the tabs in a [TvTabBar].
+///
+/// Shares the bar's exact pill geometry and focus style so it aligns seamlessly
+/// with adjacent tabs without taking tab selection.
+class TvTabAction {
+  final String title;
+  final Widget? icon;
+  final VoidCallback? onTap;
+  final bool loading;
+
+  const TvTabAction({
+    required this.title,
+    this.icon,
+    this.onTap,
+    this.loading = false,
+  });
+}
+
 class TvTabBar extends StatefulWidget {
   final List<TvTabItemData> tabs;
   final int currentIndex;
   final void Function(int index) onTabChange;
+
+  /// Optional standalone action pill rendered directly to the left of the first
+  /// tab (e.g., a manual refresh button to the left of the status tabs).
+  final TvTabAction? leadingAction;
 
   /// Pressing the tab that is already current: reload what it shows.
   ///
@@ -107,6 +129,7 @@ class TvTabBar extends StatefulWidget {
     required this.tabs,
     required this.currentIndex,
     required this.onTabChange,
+    this.leadingAction,
     this.effects,
     this.onTabRefresh,
     this.refreshing = false,
@@ -195,6 +218,51 @@ class _TvTabBarState extends State<TvTabBar> {
 
   GlobalKey _keyFor(int index, TvTabItemData tab) => _tabKeys.putIfAbsent(_keyId(index, tab), () => GlobalKey());
 
+  List<DpadEffect> _buildPillEffects({
+    required TvThemeData currentTvTheme,
+    required BorderRadius borderRadius,
+    required double height,
+    required double textScale,
+    required bool isSelected,
+  }) {
+    return widget.effects ??
+        [
+          ...TvFocusStyle.effects(currentTvTheme, borderRadius, scale: 1.08),
+          DpadCustomEffect((context, state, child) {
+            final isFocused = state.focused;
+
+            final Color bgColor;
+            if (isSelected) {
+              bgColor = currentTvTheme.focusColor;
+            } else if (isFocused) {
+              bgColor = currentTvTheme.focusColor.withValues(alpha: 0.5);
+            } else {
+              bgColor = currentTvTheme.buttonSurface.withValues(
+                alpha: currentTvTheme.isLight ? 0.85 : 0.75,
+              );
+            }
+            const Color foregroundColor = Colors.white;
+            final TextStyle baseStyle = AppTextStyles.t22.copyWith(fontWeight: FontWeight.w500);
+
+            return AnimatedContainer(
+              duration: TvFocusStyle.focusDuration(isFocused),
+              curve: TvFocusStyle.curve,
+              height: height,
+              alignment: Alignment.center,
+              padding: EdgeInsets.symmetric(horizontal: 28.w * textScale),
+              decoration: BoxDecoration(color: bgColor, borderRadius: borderRadius),
+              child: IconTheme(
+                data: IconThemeData(color: foregroundColor),
+                child: DefaultTextStyle(
+                  style: baseStyle.copyWith(color: foregroundColor),
+                  child: child,
+                ),
+              ),
+            );
+          }),
+        ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final currentTvTheme = context.tvTheme;
@@ -205,6 +273,8 @@ class _TvTabBarState extends State<TvTabBar> {
     final double textScale = TvTextScale.factorOf(context);
     final double height = 36.0.h * textScale.clamp(1.0, 1.2);
     final borderRadius = BorderRadius.circular(999);
+    final TvTabAction? leadingAction = widget.leadingAction;
+    final bool hasLeading = leadingAction != null;
 
     return DpadRegion(
       horizontalEdge: DpadEdgeBehavior.leave,
@@ -229,64 +299,78 @@ class _TvTabBarState extends State<TvTabBar> {
                 // Vertical padding gives the focus glow room to render without
                 // being clipped by the container bounds.
                 padding: EdgeInsets.symmetric(horizontal: 16.ts(context), vertical: 12.ts(context)),
-                itemCount: widget.tabs.length,
+                itemCount: widget.tabs.length + (hasLeading ? 1 : 0),
                 itemBuilder: (context, index) {
-                  final tab = widget.tabs[index];
-                  final isSelected = widget.currentIndex == index;
-
-                  final dynamicEffects =
-                      widget.effects ??
-                      [
-                        ...TvFocusStyle.effects(currentTvTheme, borderRadius, scale: 1.08),
-                        DpadCustomEffect((context, state, child) {
-                          final isFocused = state.focused;
-
-                          final Color bgColor;
-                          if (isSelected) {
-                            bgColor = currentTvTheme.focusColor;
-                          } else if (isFocused) {
-                            bgColor = currentTvTheme.focusColor.withValues(alpha: 0.5);
-                          } else {
-                            bgColor = currentTvTheme.buttonSurface.withValues(
-                              alpha: currentTvTheme.isLight ? 0.85 : 0.75,
-                            );
+                  if (hasLeading && index == 0) {
+                    final action = leadingAction;
+                    final actionEffects = _buildPillEffects(
+                      currentTvTheme: currentTvTheme,
+                      borderRadius: borderRadius,
+                      height: height,
+                      textScale: textScale,
+                      isSelected: false,
+                    );
+                    return Padding(
+                      key: const ValueKey<String>('tv_tab_bar_leading_action'),
+                      padding: EdgeInsets.symmetric(horizontal: 6.ts(context)),
+                      child: DpadFocusable(
+                        effects: actionEffects,
+                        onSelect: () {
+                          if (!action.loading) {
+                            action.onTap?.call();
                           }
-                          const Color foregroundColor = Colors.white;
-                          final TextStyle baseStyle = AppTextStyles.t22.copyWith(fontWeight: FontWeight.w500);
-
-                          return AnimatedContainer(
-                            duration: TvFocusStyle.focusDuration(isFocused),
-                            curve: TvFocusStyle.curve,
-                            height: height,
-                            alignment: Alignment.center,
-                            padding: EdgeInsets.symmetric(horizontal: 28.w * textScale),
-                            decoration: BoxDecoration(color: bgColor, borderRadius: borderRadius),
-                            child: IconTheme(
-                              data: IconThemeData(color: foregroundColor),
-                              child: DefaultTextStyle(
-                                style: baseStyle.copyWith(color: foregroundColor),
-                                child: child,
+                        },
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            if (action.icon != null) ...[
+                              SizedBox(
+                                width: 24.w * textScale,
+                                height: 24.w * textScale,
+                                child: FittedBox(
+                                  fit: BoxFit.contain,
+                                  child: _SpinningIcon(spinning: action.loading, child: action.icon!),
+                                ),
                               ),
+                              SizedBox(width: 10.w * textScale),
+                            ],
+                            Center(
+                              child: Text(action.title, maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis),
                             ),
-                          );
-                        }),
-                      ];
+                          ],
+                        ),
+                      ),
+                    );
+                  }
+
+                  final tabIndex = hasLeading ? index - 1 : index;
+                  final tab = widget.tabs[tabIndex];
+                  final isSelected = widget.currentIndex == tabIndex;
+                  final dynamicEffects = _buildPillEffects(
+                    currentTvTheme: currentTvTheme,
+                    borderRadius: borderRadius,
+                    height: height,
+                    textScale: textScale,
+                    isSelected: isSelected,
+                  );
 
                   return Padding(
-                    key: _keyFor(index, tab),
+                    key: _keyFor(tabIndex, tab),
                     padding: EdgeInsets.symmetric(horizontal: 6.ts(context)),
                     child: DpadFocusable(
                       effects: dynamicEffects,
-                      focusNode: index == 0 ? widget.firstTabFocusNode : null,
+                      focusNode: tabIndex == 0 ? widget.firstTabFocusNode : null,
                       onFocusChange: (focused) {
-                        if (!focused || !widget.switchOnFocus || index == widget.currentIndex) return;
-                        (widget.onTabFocused ?? widget.onTabChange)(index);
+                        if (!focused || !widget.switchOnFocus || tabIndex == widget.currentIndex) return;
+                        (widget.onTabFocused ?? widget.onTabChange)(tabIndex);
                       },
                       onSelect: () {
-                        if (index == widget.currentIndex) {
-                          _handleRefresh(index);
+                        if (tabIndex == widget.currentIndex) {
+                          _handleRefresh(tabIndex);
                         } else {
-                          widget.onTabChange(index);
+                          widget.onTabChange(tabIndex);
                         }
                       },
                       child: Row(
@@ -327,6 +411,53 @@ class _TvTabBarState extends State<TvTabBar> {
         ],
       ),
     );
+  }
+}
+
+/// Continuously rotates [child] while [spinning] is true and stops cleanly when
+/// idle so no ticker runs unless a refresh is active.
+class _SpinningIcon extends StatefulWidget {
+  const _SpinningIcon({required this.spinning, required this.child});
+
+  final bool spinning;
+  final Widget child;
+
+  @override
+  State<_SpinningIcon> createState() => _SpinningIconState();
+}
+
+class _SpinningIconState extends State<_SpinningIcon> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.spinning) _controller.repeat();
+  }
+
+  @override
+  void didUpdateWidget(_SpinningIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.spinning && !oldWidget.spinning) {
+      _controller.repeat();
+    } else if (!widget.spinning && oldWidget.spinning) {
+      _controller.stop();
+      _controller.reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RotationTransition(turns: _controller, child: widget.child);
   }
 }
 
