@@ -321,6 +321,34 @@ class NativeVideoOutput {
   }
 }
 
+/// Computes the native Android `SurfaceView` dimensions for a video of
+/// [videoWidth]×[videoHeight] inside a viewport of [box] under [fit].
+///
+/// `vo=mediacodec_embed` stretches the decoded frame across the whole surface,
+/// so the surface itself must carry the fitted aspect ratio (for `contain` it
+/// shrinks inside [box] leaving black bars; for `cover` / `fitWidth` /
+/// `fitHeight` it grows past [box] at true aspect ratio so the enclosing
+/// `ClipRect` crops without distorting the picture).
+@visibleForTesting
+Size nativeVideoSurfaceSize({
+  required Size box,
+  required int videoWidth,
+  required int videoHeight,
+  required BoxFit fit,
+}) {
+  if (!box.isFinite || box.isEmpty || videoWidth <= 0 || videoHeight <= 0) {
+    return box;
+  }
+  final Size input = Size(videoWidth.toDouble(), videoHeight.toDouble());
+  final FittedSizes fitted = applyBoxFit(fit, input, box);
+  if (fitted.source.width <= 0 || fitted.source.height <= 0) {
+    return box;
+  }
+  final double scaleX = fitted.destination.width / fitted.source.width;
+  final double scaleY = fitted.destination.height / fitted.source.height;
+  return Size(input.width * scaleX, input.height * scaleY);
+}
+
 /// The native SurfaceView a room shows mpv through. Mounted with the room, so
 /// the surface exists before the player starts decoding.
 class NativeVideoSurfaceHost extends StatefulWidget {
@@ -404,10 +432,12 @@ class _NativeVideoSurfaceHostState extends State<NativeVideoSurfaceHost> {
     final Size box = constraints.biggest;
     final MediaKitPlayerAdapter? adapter = _watched;
     if (adapter == null || !adapter.available || !box.isFinite) return box;
-    final int width = adapter.player.state.width ?? 0;
-    final int height = adapter.player.state.height ?? 0;
-    if (width <= 0 || height <= 0) return box;
-    return applyBoxFit(fit, Size(width.toDouble(), height.toDouble()), box).destination;
+    return nativeVideoSurfaceSize(
+      box: box,
+      videoWidth: adapter.player.state.width ?? 0,
+      videoHeight: adapter.player.state.height ?? 0,
+      fit: fit,
+    );
   }
 
   @override
@@ -420,6 +450,13 @@ class _NativeVideoSurfaceHostState extends State<NativeVideoSurfaceHost> {
           final Size size = _surfaceSize(constraints, fit);
           return ClipRect(
             child: OverflowBox(
+              alignment: Alignment.center,
+              // Must loosen minWidth/minHeight: under Stack(fit: StackFit.expand)
+              // the incoming constraints are tight (e.g. 1920x1080), so leaving
+              // minWidth null inherited 1920 and clamped portrait surfaces
+              // (607.5x1080) back up to full 1920x1080 in release builds.
+              minWidth: 0,
+              minHeight: 0,
               maxWidth: size.width,
               maxHeight: size.height,
               child: SizedBox.fromSize(
