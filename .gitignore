@@ -35,7 +35,9 @@ venv/
 #.vscode/
 
 # AI / Agent local working directories
-.agents/
+.agents/*
+!.agents/environment.json
+!.agents/setup.sh
 .aws/
 .codex/
 .zcode/
