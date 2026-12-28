@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'package:pure_live/services/index.dart';
 import 'package:pure_live/platforms/sites.dart';
 import 'package:pure_live/exports/package_export.dart';
+import 'package:pure_live/platforms/douyin/douyin_login_cookie.dart';
+import 'package:pure_live/platforms/douyin/douyin_site.dart';
 import 'package:pure_live/platforms/douyu/douyu_utils.dart';
 import 'package:pure_live/domains/device/tv_remote_receiver.dart';
 import 'package:pure_live/domains/device/models/server_state.dart';
 import 'package:pure_live/features/settings/pages/account_settings_section.dart';
+import 'package:pure_live/features/settings/pages/douyin_qr_login_page.dart';
 
 /// One platform's cookie page: the cookie itself is entered on the phone.
 ///
@@ -23,6 +27,8 @@ class AccountCookiePage extends ConsumerStatefulWidget {
   ConsumerState<AccountCookiePage> createState() => _AccountCookiePageState();
 }
 
+enum _DouyinVerifyStatus { idle, verifying, valid, guestOnly, invalid, networkError }
+
 class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
   /// Address of the phone page, empty until the bridge answers.
   String _phoneUrl = '';
@@ -30,7 +36,17 @@ class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
   bool _renewing = false;
   String _message = '';
 
+  _DouyinVerifyStatus _douyinStatus = _DouyinVerifyStatus.idle;
+  DouyinAccountInfo? _douyinAccount;
+  String _verifiedDouyinCookie = '';
+  int _douyinVerifyToken = 0;
+
   late final bool _isDouyu = widget.platform.siteId == Sites.douyuSite;
+  late final bool _isDouyin = widget.platform.siteId == Sites.douyinSite;
+
+  /// Scan login runs Douyin's page in a WebView, which only exists on Android
+  /// here. Everywhere else the phone page stays the only way in.
+  late final bool _canScanDouyin = _isDouyin && Platform.isAndroid;
 
   @override
   void initState() {
@@ -87,6 +103,13 @@ class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
       ref.read(cookieControllerProvider.notifier).clearDouyuSession();
     } else {
       widget.platform.apply('');
+      if (_isDouyin) {
+        DouyinSite.invalidateCookieCache();
+        _douyinVerifyToken++;
+        _verifiedDouyinCookie = '';
+        _douyinAccount = null;
+        _douyinStatus = _DouyinVerifyStatus.idle;
+      }
     }
 
     if (!mounted) return;
@@ -94,6 +117,101 @@ class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
     setState(() {
       _message = _isDouyu ? _douyuSessionSummary('') : i18n('clear_success');
     });
+  }
+
+  Future<void> _scanDouyinLogin() async {
+    final bool? signedIn = await Navigator.of(
+      context,
+    ).push<bool>(MaterialPageRoute(builder: (_) => const DouyinQrLoginPage()));
+    if (signedIn != true || !mounted) return;
+    setState(() => _message = i18n('douyin_qr_login_success'));
+    final String latest = ref.read(cookieControllerProvider).douyinCookie;
+    unawaited(_verifyDouyinSession(latest, force: true));
+  }
+
+  Future<void> _verifyDouyinSession(String cookie, {bool force = false}) async {
+    final String trimmed = cookie.trim();
+    if (trimmed.isEmpty) {
+      if (!mounted) return;
+      _douyinVerifyToken++;
+      setState(() {
+        _verifiedDouyinCookie = '';
+        _douyinAccount = null;
+        _douyinStatus = _DouyinVerifyStatus.idle;
+      });
+      return;
+    }
+
+    if (!force && trimmed == _verifiedDouyinCookie && _douyinStatus != _DouyinVerifyStatus.idle) {
+      return;
+    }
+
+    _verifiedDouyinCookie = trimmed;
+    if (!hasDouyinSessionCookie(trimmed)) {
+      if (!mounted) return;
+      _douyinVerifyToken++;
+      setState(() {
+        _douyinAccount = null;
+        _douyinStatus = _DouyinVerifyStatus.guestOnly;
+      });
+      return;
+    }
+
+    final int token = ++_douyinVerifyToken;
+    if (mounted) {
+      setState(() => _douyinStatus = _DouyinVerifyStatus.verifying);
+    }
+
+    try {
+      final DouyinAccountInfo? account = await DouyinSite().fetchAccountInfo(trimmed);
+      if (!mounted || token != _douyinVerifyToken) return;
+      setState(() {
+        _douyinAccount = account;
+        _douyinStatus = account != null ? _DouyinVerifyStatus.valid : _DouyinVerifyStatus.invalid;
+      });
+    } catch (e) {
+      CoreLog.error(e);
+      if (!mounted || token != _douyinVerifyToken) return;
+      setState(() {
+        _douyinAccount = null;
+        _douyinStatus = _DouyinVerifyStatus.networkError;
+      });
+    }
+  }
+
+  Widget _buildDouyinStatusLine(TvThemeData theme) {
+    return switch (_douyinStatus) {
+      _DouyinVerifyStatus.verifying => _StatusLine(
+        text: i18n('douyin_cookie_verifying'),
+        color: theme.secondaryTextColor,
+        icon: Icons.hourglass_top_rounded,
+      ),
+      _DouyinVerifyStatus.valid => _StatusLine(
+        text: i18n('douyin_cookie_logged_in', args: {'name': _douyinAccount?.nickname ?? ''}),
+        color: const Color(0xFF4CAF50),
+        icon: Icons.verified_rounded,
+      ),
+      _DouyinVerifyStatus.guestOnly => _StatusLine(
+        text: i18n('douyin_cookie_guest_only'),
+        color: const Color(0xFFFFA726),
+        icon: Icons.warning_amber_rounded,
+      ),
+      _DouyinVerifyStatus.invalid => _StatusLine(
+        text: i18n('douyin_cookie_invalid'),
+        color: const Color(0xFFEF5350),
+        icon: Icons.error_outline_rounded,
+      ),
+      _DouyinVerifyStatus.networkError => _StatusLine(
+        text: i18n('douyin_cookie_verify_failed'),
+        color: const Color(0xFFFFA726),
+        icon: Icons.wifi_off_rounded,
+      ),
+      _DouyinVerifyStatus.idle => _StatusLine(
+        text: i18n('cookie_configured'),
+        color: const Color(0xFF4CAF50),
+        icon: Icons.verified_rounded,
+      ),
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -202,6 +320,19 @@ class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
     final String stored = widget.platform.read(cookies);
     final bool configured = _isDouyu ? DouyuUtils.hasSession(stored) : stored.isNotEmpty;
 
+    if (_isDouyin) {
+      final String trimmed = stored.trim();
+      if (trimmed.isNotEmpty && trimmed != _verifiedDouyinCookie) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_verifyDouyinSession(trimmed));
+        });
+      } else if (trimmed.isEmpty && _verifiedDouyinCookie.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_verifyDouyinSession(''));
+        });
+      }
+    }
+
     // Centred rather than split into columns: the page has one job, and the
     // phone does it. Same shell as the bilibili account page — a bounded
     // height plus Align is what actually centres here: the section scaffold
@@ -259,11 +390,14 @@ class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
               // "empty" state next to the QR that fills it is noise.
               if (configured) ...[
                 SizedBox(height: 18.ts(context)),
-                _StatusLine(
-                  text: _isDouyu ? _douyuSessionSummary(stored) : i18n('cookie_configured'),
-                  color: const Color(0xFF4CAF50),
-                  icon: Icons.verified_rounded,
-                ),
+                if (_isDouyin)
+                  _buildDouyinStatusLine(theme)
+                else
+                  _StatusLine(
+                    text: _isDouyu ? _douyuSessionSummary(stored) : i18n('cookie_configured'),
+                    color: const Color(0xFF4CAF50),
+                    icon: Icons.verified_rounded,
+                  ),
               ],
 
               if (_isDouyu) ...[
@@ -289,6 +423,23 @@ class _AccountCookiePageState extends ConsumerState<AccountCookiePage> {
                 spacing: 20.ts(context),
                 runSpacing: 12.ts(context),
                 children: [
+                  if (_canScanDouyin)
+                    TvButton(
+                      title: i18n('douyin_qr_login'),
+                      size: TvButtonSize.medium,
+                      icon: Icon(Icons.qr_code_scanner_rounded, size: 20.ts(context)),
+                      onTap: () => unawaited(_scanDouyinLogin()),
+                    ),
+                  if (_isDouyin)
+                    TvButton(
+                      title: i18n('douyin_cookie_verify_now'),
+                      size: TvButtonSize.medium,
+                      isSecondary: true,
+                      icon: Icon(Remix.refresh_line, size: 20.ts(context)),
+                      onTap: _douyinStatus == _DouyinVerifyStatus.verifying || !configured
+                          ? null
+                          : () => unawaited(_verifyDouyinSession(stored, force: true)),
+                    ),
                   if (_isDouyu)
                     TvButton(
                       title: i18n('douyu_cookie_refresh_now'),

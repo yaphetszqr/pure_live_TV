@@ -1,6 +1,7 @@
 import 'dart:developer';
 import 'dart:io';
 
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:pure_live/core/common/proxy_routing.dart' as proxy_routing;
 import 'package:pure_live/core/i18n/locale_helper.dart';
@@ -14,8 +15,25 @@ class LocalNetworkAccess {
 
   static bool _requestedThisSession = false;
 
+  /// Android 17's API level, where ACCESS_LOCAL_NETWORK first exists.
+  static const int _firstGatedSdk = 37;
+
+  static int? _sdkInt;
+  static Future<int>? _sdkIntFuture;
+
+  /// Below API 37 the permission does not exist and local-network sockets are
+  /// always allowed. permission_handler then resolves it to no manifest names
+  /// and answers *denied* to both check and request, which blocked the
+  /// device-sync server on every older device; so it is not asked at all.
+  static Future<bool> _isGated() async {
+    final int sdk = _sdkInt ??= await (_sdkIntFuture ??= DeviceInfoPlugin().androidInfo
+        .then((info) => info.version.sdkInt)
+        .whenComplete(() => _sdkIntFuture = null));
+    return sdk >= _firstGatedSdk;
+  }
+
   /// Requests the permission once per session when an enabled proxy points at
-  /// the local network; older Android versions report it as granted.
+  /// the local network; a no-op below Android 17.
   static Future<void> ensureForProxies(Iterable<({bool enabled, String host})> proxies) async {
     if (!Platform.isAndroid) return;
     final needsLan = proxies.any((p) => p.enabled && proxy_routing.isLocalNetworkProxyHost(p.host));
@@ -28,6 +46,7 @@ class LocalNetworkAccess {
   static Future<bool> ensure() async {
     if (!Platform.isAndroid) return true;
     try {
+      if (!await _isGated()) return true;
       final status = await Permission.accessLocalNetwork.status;
       if (status.isGranted || status.isLimited) return true;
       if (_requestedThisSession && !status.isDenied) return false;

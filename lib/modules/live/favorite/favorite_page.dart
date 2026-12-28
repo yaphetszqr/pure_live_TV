@@ -282,6 +282,12 @@ class _FavoritePageState extends ConsumerState<FavoritePage> with RouteAware {
                 TvTabBar(
                   tabs: statusTabs,
                   currentIndex: favoriteState.tabOnlineIndex,
+                  leadingAction: TvTabAction(
+                    title: i18n('refresh'),
+                    icon: const Icon(Icons.refresh_rounded),
+                    loading: favoriteState.isLoading,
+                    onTap: () => ref.read(favoriteProvider.notifier).refreshData(),
+                  ),
                   // Both bars refresh the same list, so only the one above the
                   // grid carries the line: pressing this one still reloads, the
                   // line just shows up next to the list instead of lighting a

@@ -1,12 +1,14 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_screenutil_plus/flutter_screenutil_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dpad/dpad.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:pure_live/modules/live/favorite/favorite_page.dart';
+import 'package:pure_live/modules/live/favorite/favorite_provider.dart';
 import 'package:pure_live/services/favorites/favorite_room_controller.dart';
 import 'package:pure_live/services/favorites/favorite_settings_model.dart';
 import 'package:pure_live/services/settings/settings.dart';
@@ -30,6 +32,15 @@ class _FakeFavoriteController extends FavoriteRoomController {
 
   @override
   FavoriteSettingsModel build() => initial;
+}
+
+class _SpyFavoriteNotifier extends FavoriteNotifier {
+  int refreshCalls = 0;
+
+  @override
+  Future<void> refreshData({bool scopeAll = false}) async {
+    refreshCalls++;
+  }
 }
 
 LiveRoom _room(String id, String title) {
@@ -238,6 +249,72 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('favorite_empty_recording_title'), findsOneWidget, reason: '当前筛选暂无录播');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  testWidgets('refresh button sits to the left of live tab and triggers refreshData', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1920, 1080);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final spy = _SpyFavoriteNotifier();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          favoriteRoomControllerProvider.overrideWith(
+            () => _FakeFavoriteController(
+              FavoriteSettingsModel(favoriteRooms: <LiveRoom>[_room('1', '测试房间')]),
+            ),
+          ),
+          favoriteProvider.overrideWith(() => spy),
+        ],
+        child: ScreenUtilPlusInit(
+          designSize: const Size(1920, 1080),
+          autoRebuild: false,
+          minTextAdapt: false,
+          splitScreenMode: false,
+          child: MaterialApp(
+            builder: Dpad.wrap(),
+            theme: ThemeData(extensions: <ThemeExtension<dynamic>>[TvThemeExtension(theme: darkTvTheme)]),
+            home: const FavoritePage(),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final refreshFinder = find.byKey(const ValueKey<String>('tv_tab_bar_leading_action'));
+    final liveTabFinder = find.ancestor(of: find.text('live'), matching: find.byType(DpadFocusable));
+    expect(refreshFinder, findsOneWidget);
+    expect(liveTabFinder, findsOneWidget);
+    expect(find.descendant(of: refreshFinder, matching: find.byIcon(Icons.refresh_rounded)), findsOneWidget);
+
+    final Rect refreshRect = tester.getRect(refreshFinder);
+    final Rect liveRect = tester.getRect(liveTabFinder);
+    expect(refreshRect.right, lessThanOrEqualTo(liveRect.left));
+    expect((refreshRect.center.dy - liveRect.center.dy).abs(), lessThan(2.0));
+    expect((refreshRect.height - liveRect.height).abs(), lessThan(2.0));
+
+    // Tap refreshes directly without changing the active tab.
+    await tester.tap(refreshFinder);
+    await tester.pump();
+    expect(spy.refreshCalls, 1);
+
+    // D-pad navigation: moving Left from "live" focuses the refresh pill, and
+    // pressing Select/Enter triggers refreshData().
+    final FocusNode liveFocus =
+        tester.widget<Focus>(find.descendant(of: liveTabFinder, matching: find.byType(Focus)).first).focusNode!;
+    liveFocus.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    expect(spy.refreshCalls, 2);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 50));

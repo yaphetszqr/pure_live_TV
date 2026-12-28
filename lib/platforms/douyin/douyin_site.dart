@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:pure_live/exports/exports.dart';
+import 'package:pure_live/platforms/douyin/douyin_login_cookie.dart';
 
 class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRefresher {
   @override
@@ -17,10 +18,21 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
 
   static const String kDefaultAuthority = "live.douyin.com";
 
-  /// Cookie supplied by the user.
+  /// Active cookie cache (either the user's configured cookie or an anonymous
+  /// `ttwid` cookie). Always re-checked against [CookieController.douyinCookie]
+  /// so signing in or clearing the account takes effect immediately.
   static String cookie = "";
+  static String _configuredCookieSnapshot = "";
   static Future<String>? _anonymousCookieRequest;
   static final String _anonymousUserUniqueId = generateAnonymousUserUniqueId();
+
+  /// Clears the in-memory cookie cache so the next request reloads from
+  /// settings (or fetches a fresh anonymous cookie).
+  static void invalidateCookieCache() {
+    cookie = "";
+    _configuredCookieSnapshot = "";
+    _anonymousCookieRequest = null;
+  }
 
   Map<String, dynamic> headers = {
     "Authority": kDefaultAuthority,
@@ -30,10 +42,23 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
 
   Future<Map<String, dynamic>> getRequestHeaders() async {
     try {
-      if (cookie.isNotEmpty) {
+      // Read configured account cookie before any cached anonymous cookie so a
+      // freshly signed-in session takes effect immediately without restarting.
+      final configured = SettingsService.to.cookieManager.douyinCookie.v.trim();
+      if (configured.isNotEmpty) {
+        _configuredCookieSnapshot = configured;
+        cookie = configured;
         return {...headers, "cookie": cookie};
-      } else if (SettingsService.to.cookieManager.douyinCookie.v.isNotEmpty) {
-        cookie = SettingsService.to.cookieManager.douyinCookie.v;
+      }
+
+      // If the user cleared a previously configured account cookie, drop the
+      // cached session instead of continuing to send the signed-out cookie.
+      if (_configuredCookieSnapshot.isNotEmpty) {
+        _configuredCookieSnapshot = "";
+        cookie = "";
+      }
+
+      if (cookie.isNotEmpty) {
         return {...headers, "cookie": cookie};
       }
 
@@ -82,6 +107,9 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
         },
       );
       if (result is Map<String, dynamic>) {
+        if (parseDouyinUserInfo(result) == null) {
+          return {};
+        }
         final data = result["data"];
         if (data is Map<String, dynamic>) {
           return data;
@@ -92,6 +120,28 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
       CoreLog.error(e);
     }
     return {};
+  }
+
+  /// Verifies [cookie] against `/webcast/user/me/` and returns the signed-in
+  /// account metadata, or null when unauthenticated/expired. Throws on network
+  /// failure so callers can distinguish offline errors from expired sessions.
+  Future<DouyinAccountInfo?> fetchAccountInfo(String cookie) async {
+    final trimmed = cookie.trim();
+    if (trimmed.isEmpty) return null;
+    final result = await HttpClient.instance.getJson(
+      "https://live.douyin.com/webcast/user/me/",
+      queryParameters: {"aid": DouyinRequestParams.aidValue},
+      header: {
+        "user-agent": DouyinRequestParams.kDefaultUserAgent,
+        'accept': 'application/json, text/plain, */*',
+        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        "Cookie": trimmed,
+      },
+    );
+    if (result is Map<String, dynamic>) {
+      return parseDouyinUserInfo(result);
+    }
+    return null;
   }
 
   String extractCategoryDataJson(String source) {
@@ -408,13 +458,13 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
     return getRoomDetail(room);
   }
 
-  /// Resolves [roomId], which the platform stores either as a short web rid or
-  /// as a 19-digit room id.
+  /// Resolves [roomId], which the platform stores as a short web rid, a Douyin
+  /// `unique_id`/`short_id`, or a 17+ digit numeric broadcast room id.
   Future<LiveRoom> _roomDetail(String roomId, {required bool includeEntryExtras}) async {
-    if (roomId.length <= 16) {
-      return await getRoomDetailByWebRid(roomId, includeEntryExtras: includeEntryExtras);
+    if (RegExp(r'^\d{17,}$').hasMatch(roomId)) {
+      return await getRoomDetailByRoomId(roomId, includeEntryExtras: includeEntryExtras);
     }
-    return await getRoomDetailByRoomId(roomId, includeEntryExtras: includeEntryExtras);
+    return await getRoomDetailByWebRid(roomId, includeEntryExtras: includeEntryExtras);
   }
 
   Future<LiveRoom> getRoomDetailByRoomId(String roomId, {bool includeEntryExtras = true}) async {
@@ -503,18 +553,30 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
     // Read the room info.
     var data = await _getRoomDataByApi(webRid);
 
-    var roomData = data["data"][0];
-    var userData = data["user"];
-    var roomId = roomData["id_str"].toString();
+    final roomsList = data["data"] is List ? data["data"] as List : const [];
+    final roomData = roomsList.isNotEmpty && roomsList[0] is Map ? roomsList[0] as Map : const <String, dynamic>{};
+    final userData = data["user"] is Map ? data["user"] as Map : const <String, dynamic>{};
+    final roomId = roomData["id_str"]?.toString() ?? "";
 
     var userUniqueId = _anonymousUserUniqueId;
 
-    var owner = roomData["owner"];
+    final owner = roomData["owner"] is Map ? roomData["owner"] as Map : null;
 
     final roomStatus = int.tryParse(roomData['status']?.toString() ?? '') == 2;
     final totalViewers = roomStatus ? douyinTotalViewers(roomData) : '';
     final onlineViewers = roomStatus ? douyinOnlineViewers(roomData) : '';
     final nativeAudience = totalViewers.isNotEmpty ? totalViewers : onlineViewers;
+
+    String firstImg(dynamic img) {
+      final list = img is Map ? img['url_list'] : null;
+      return list is List && list.isNotEmpty ? list.first?.toString() ?? '' : '';
+    }
+
+    final dynamic rawNick = roomStatus ? (owner?["nickname"]) : userData["nickname"];
+    final nick = rawNick?.toString() ?? userData["nickname"]?.toString() ?? owner?["nickname"]?.toString() ?? "";
+    final title = (roomData["title"]?.toString() ?? "").isNotEmpty ? roomData["title"].toString() : nick;
+    final avatar = roomStatus ? firstImg(owner?["avatar_thumb"]) : firstImg(userData["avatar_thumb"]);
+    final cover = roomStatus ? firstImg(roomData["cover"]) : "";
 
     // Mainly here to collect the cookie the danmaku WebSocket needs, so a
     // refresh — which does not build danmaku credentials — skips the request.
@@ -523,12 +585,10 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
         : "";
     return LiveRoom(
       roomId: webRid,
-      title: roomData["title"].toString(),
-      cover: roomStatus ? roomData["cover"]["url_list"][0].toString() : "",
-      nick: roomStatus ? owner["nickname"].toString() : userData["nickname"].toString(),
-      avatar: roomStatus
-          ? owner["avatar_thumb"]["url_list"][0].toString()
-          : userData["avatar_thumb"]["url_list"][0].toString(),
+      title: title,
+      cover: cover,
+      nick: nick,
+      avatar: avatar,
       watching: nativeAudience,
       totalViewers: totalViewers,
       onlineViewers: onlineViewers,
@@ -892,9 +952,8 @@ class DouyinSite implements LiveSite, LiveSiteRecordRoomResolver, LiveSiteRoomRe
   }
 
   @override
-  Future<List<LiveAnchorItem>> searchAnchors(String keyword, {int page = 1, int pageSize = 30}) async {
-    throw Exception(i18n('douyin_anchor_search_unsupported'));
-  }
+  Future<List<LiveAnchorItem>> searchAnchors(String keyword, {int page = 1, int pageSize = 30}) =>
+      DouyinSearch.searchAnchors(keyword, page: page, pageSize: pageSize);
 
   @override
   Future<bool> getLiveStatus(LiveRoom room) async {

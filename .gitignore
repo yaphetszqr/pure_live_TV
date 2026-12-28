@@ -2,13 +2,26 @@
 *.class
 *.log
 *.pyc
+*.pyo
+*.pyd
 *.swp
+*.swo
+*~
+*.bak
+*.tmp
+*.orig
 .DS_Store
+Thumbs.db
 .atom/
 .buildlog/
 .history
 .svn/
 migrate_working_dir/
+
+# Python
+__pycache__/
+.venv/
+venv/
 
 # IntelliJ related
 *.iml
@@ -21,16 +34,28 @@ migrate_working_dir/
 # is commented out by default.
 #.vscode/
 
+# AI / Agent local working directories
+.agents/*
+!.agents/environment.json
+!.agents/setup.sh
+.aws/
+.codex/
+.zcode/
+
 # Flutter/Dart/Pub related
 **/doc/api/
 **/ios/Flutter/.last_build_id
-.dart_tool/
-.flutter-plugins
-.flutter-plugins-dependencies
-.packages
-.pub-cache/
-.pub/
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/.packages
+**/.pub-cache/
+**/.pub/
 /build/
+**/pubspec_overrides.yaml
+pubspec.lock
+coverage/
+*.lcov
 
 # Symbolication related
 app.*.symbols
@@ -38,22 +63,37 @@ app.*.symbols
 # Obfuscation related
 app.*.map.json
 
-# Android Studio will place build artifacts here
+# Android / Gradle / Kotlin build artifacts & signing secrets
+**/.gradle/
+**/.kotlin/
+**/.cxx/
+/android/build/
+/android/**/build/
+/plugins/**/android/build/
 /android/app/debug
 /android/app/profile
 /android/app/release
-/android/local.properties
-pubspec.lock
-key.properties
+**/local.properties
+**/key.properties
+**/keystore.properties
 **/*.keystore
 **/*.jks
-
 /assets/keystore/
-pubspec.lock
-/android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.hprof
 
+# iOS / Xcode build artifacts
+*.ipa
+*.dSYM.zip
+*.dSYM
 
 # 排除内置前端项目的依赖和本地开发产物
 **/web_remote/node_modules/
 **/web_remote/dist/
+**/web_remote/dist-ssr/
 **/web_remote/.local
+**/web_remote/*.local
+*.tsbuildinfo
