@@ -370,7 +370,20 @@ final class _BetterPlayerFactory implements PlayerAdapterFactory {
   const _BetterPlayerFactory();
 
   @override
-  PlayerAdapter create(String id) => BetterPlayerAdapter(id: id, capabilities: BetterPlayerAdapter.defaultCapabilities);
+  PlayerAdapter create(String id) => BetterPlayerAdapter(
+    id: id,
+    capabilities: BetterPlayerAdapter.defaultCapabilities,
+    // The adapter owns controller disposal via forceDispose; disabling
+    // widget-driven autoDispose prevents an outgoing route finishing its exit
+    // animation from disposing a controller shared with a newly pushed room.
+    configuration: const BetterPlayerConfiguration(
+      handleLifecycle: false,
+      fullScreenByDefault: false,
+      looping: false,
+      autoDispose: false,
+      controlsConfiguration: BetterPlayerControlsConfiguration(showControls: false),
+    ),
+  );
 
   @override
   bool supports(String id) => id == BackendIds.betterPlayer || id.isEmpty;

@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pure_live/exports/package_export.dart';
 import 'package:media_core_logging/media_core_logging.dart';
 import 'package:pure_live/player/global_player_service.dart';
+import 'package:pure_live/player/native/native_video_output.dart';
 import 'package:pure_live/app/bootstrap/app_path_manager.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:pure_live/core/common/api_proxy_policy.dart';
@@ -70,6 +71,7 @@ class AppInitializer {
     // is created later, and the danmaku frame budget reads it before the first
     // player exists.
     unawaited(GlobalPlayerService.instance.loadPlatformProvider());
+    unawaited(NativeVideoOutput.probeHcppSupport());
 
     // Danmaku sockets reuse the proxy policy configured for API and image traffic.
     configureWebSocketProxyRouting(ApiProxyPolicy.directiveFor);

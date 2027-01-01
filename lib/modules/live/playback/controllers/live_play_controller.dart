@@ -78,10 +78,19 @@ class LivePlayController extends _$LivePlayController {
   /// spinner is the last word on screen and the remote has nothing left to press.
   static const Duration _stallReportTimeout = Duration(seconds: 30);
 
+  /// Whether this room's route has started popping and is only kept alive
+  /// while its exit transition plays out.
+  bool _exiting = false;
+
   Timer? _stallReportTimer;
 
   @override
   LivePlayState build(LivePlayArgs args) {
+    // Claim ownership synchronously so an outgoing room whose exit animation
+    // finishes while this room initializes cannot close the shared player or
+    // drop the wake lock underneath it.
+    _playerOwner = this;
+
     ref.onDispose(_teardown);
 
     ref.listen(playerSettingsControllerProvider, (prev, next) {
@@ -125,6 +134,8 @@ class LivePlayController extends _$LivePlayController {
 
   Future<void> _bootstrap() async {
     final generation = ++_generation;
+    _exiting = false;
+    _playerOwner = this;
 
     // The speakers pass to the live room: neither a music queue nor a video
     // left open may keep playing under a stream that just opened. Both keep
@@ -314,7 +325,51 @@ class LivePlayController extends _$LivePlayController {
 
   LiveRoom _hintRoom() => LiveRoom(roomId: args.roomId, platform: args.platform);
 
-  bool _isCurrent(int generation) => ref.mounted && generation == _generation;
+  bool _isCurrent(int generation) => ref.mounted && !_exiting && generation == _generation;
+
+  /// Silences this room as soon as its exit transition begins so audio does
+  /// not keep playing at full volume while the picture shrinks away.
+  void beginExit() {
+    _exiting = true;
+    _overlayHideTimer?.cancel();
+    _overlayHideTimer = null;
+    if (_playerOwner != this) return;
+    final manager = _playerManager;
+    if (manager == null) return;
+    unawaited(manager.setVolume(0.0).catchError((Object _) {}));
+  }
+
+  /// Undoes [beginExit] when the viewer re-enters the exact same room before
+  /// its previous route finishes popping (Riverpod keeps this provider alive
+  /// until the outgoing page unmounts).
+  void cancelExit() {
+    if (!_exiting) return;
+    _exiting = false;
+    _playerOwner = this;
+    final manager = _playerManager;
+    if (manager != null) {
+      unawaited(manager.setVolume(1.0).catchError((Object _) {}));
+    }
+    if (!ref.mounted || state.isOffline) return;
+    _holdScreenAwake();
+    Future<void>.microtask(() {
+      if (!ref.mounted || _exiting || state.isOffline) return;
+      if (!state.hasStartedPlayback && !state.showFailureOverlay) {
+        unawaited(_bootstrap());
+        return;
+      }
+      showRoomInfo();
+    });
+  }
+
+  /// Re-arms the wake lock after a retiring route's video widget disposes
+  /// (media_kit's `VideoState.dispose` disables wakelock unconditionally) when
+  /// another live room has already taken over.
+  static void reassertWakeLockIfActive() {
+    final owner = _playerOwner;
+    if (owner == null || !owner.ref.mounted || owner._exiting || owner.state.isOffline) return;
+    owner._holdScreenAwake();
+  }
 
   /// Starts the loading deadline. An already running one is kept unless
   /// [restart] is set, so media_core cycling through lines cannot push the
@@ -609,8 +664,11 @@ class LivePlayController extends _$LivePlayController {
 
     _channelBannerTimer?.cancel();
     _channelBannerTimer = null;
+    _overlayHideTimer?.cancel();
+    _overlayHideTimer = null;
 
-    final manager = _playerManager;
+    final manager =
+        _playerManager ?? (GlobalPlayerService.instance.initialized ? GlobalPlayerService.instance.livePlayer : null);
     _playerManager = null;
 
     // PlayerManager is a global singleton, so releasing it stops whichever
@@ -1070,6 +1128,8 @@ class LivePlayController extends _$LivePlayController {
   void dismissChannelBanner() {
     _channelBannerTimer?.cancel();
     _channelBannerTimer = null;
+    _overlayHideTimer?.cancel();
+    _overlayHideTimer = null;
 
     if (state.showChannelBanner) {
       state = state.copyWith(clearChannelBanner: true);

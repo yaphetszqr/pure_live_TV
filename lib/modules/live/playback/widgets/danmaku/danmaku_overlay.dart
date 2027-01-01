@@ -2,6 +2,7 @@ import 'package:flame_barrage/flame_barrage.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pure_live/player/danmaku_config_builder.dart';
+import 'package:pure_live/player/native/native_video_output.dart';
 import 'package:pure_live/modules/live/playback/models/live_play_args.dart';
 import 'package:pure_live/services/index.dart';
 import 'package:pure_live/core/emoji/emoji_manager.dart';
@@ -50,13 +51,29 @@ class _DanmakuOverlayState extends ConsumerState<DanmakuOverlay> {
       return const SizedBox.shrink();
     }
 
-    return IgnorePointer(
+    final Widget barrage = IgnorePointer(
       child: FlameBarrageWidget(
         config: _buildConfig(settings),
         emojiAtlas: EmojiAtlas.instance,
         controller: session,
       ),
     );
+
+    // During a native hardware-layer exit, hide the danmaku overlay so it does
+    // not render behind the shrinking SurfaceControl (HCPP) or force an extra
+    // ImageReader overlay buffer (legacy HC).
+    if (NativeVideoOutput.active) {
+      final Animation<double>? routeAnim = ModalRoute.of(context)?.animation;
+      if (routeAnim != null) {
+        return AnimatedBuilder(
+          animation: routeAnim,
+          child: barrage,
+          builder: (context, child) => routeAnim.status == AnimationStatus.reverse ? const SizedBox.shrink() : child!,
+        );
+      }
+    }
+
+    return barrage;
   }
 
   BarrageConfig _buildConfig(DanmakuSettingsModel settings) {

@@ -45,6 +45,29 @@ class NativeVideoOutput {
   /// Whether rooms render through the native surface.
   static bool get active => Platform.isAndroid && enabled.value;
 
+  static bool _hcppSupported = false;
+  static Future<bool>? _hcppProbe;
+
+  /// Whether Android 14+ Impeller HCPP (`SurfaceControl`) platform views are
+  /// supported on this device. Resolved asynchronously by [probeHcppSupport].
+  static bool get hcppSupported => _hcppSupported;
+
+  /// Queries the Flutter engine once for HCPP (`SurfaceControl`) support so
+  /// [NativeVideoSurfaceHost] can pick `initHybridAndroidView` synchronously
+  /// when a room opens, falling back to `initExpensiveAndroidView` otherwise.
+  static Future<bool> probeHcppSupport() {
+    if (!Platform.isAndroid) return Future<bool>.value(false);
+    return _hcppProbe ??= HybridAndroidViewController.checkIfSupported().then((supported) {
+      _hcppSupported = supported;
+      _log('HCPP SurfaceControl supported: $supported');
+      return supported;
+    }).catchError((Object e) {
+      _hcppSupported = false;
+      _logWarn('HCPP probe failed: $e');
+      return false;
+    });
+  }
+
   /// The player the surface belongs to. Set the moment a player is built,
   /// before it is initialized.
   final ValueNotifier<MediaKitPlayerAdapter?> owner = ValueNotifier<MediaKitPlayerAdapter?>(null);
@@ -360,18 +383,118 @@ class NativeVideoSurfaceHost extends StatefulWidget {
 
 class _NativeVideoSurfaceHostState extends State<NativeVideoSurfaceHost> {
   static const String _viewType = 'purelive/native_video_surface';
+  static const MethodChannel _exitChannel = MethodChannel('purelive/native_video_exit');
+  static const Curve _exitOpacityCurve = Interval(0, 0.20, curve: Curves.easeInOut);
 
   final NativeVideoOutput _output = NativeVideoOutput.instance;
   final Object _token = Object();
+  late final bool _useHcpp;
   MethodChannel? _channel;
+  Animation<double>? _routeAnimation;
+  bool _lockedForExit = false;
+  bool _exitHandedOff = false;
+  double _lastAlpha = 1.0;
   final List<StreamSubscription<int?>> _sizeSubscriptions = [];
   MediaKitPlayerAdapter? _watched;
+  Size? _lastSurfaceSize;
+  (int, int, int, int, int, int)? _lastSentBounds;
 
   @override
   void initState() {
     super.initState();
+    if (Platform.isAndroid && NativeVideoOutput._hcppProbe == null) {
+      unawaited(NativeVideoOutput.probeHcppSupport());
+    }
+    _useHcpp = NativeVideoOutput.hcppSupported;
     _output.attached.addListener(_onAttachedChanged);
     _onAttachedChanged();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final Animation<double>? nextAnimation = ModalRoute.of(context)?.animation;
+    if (nextAnimation != _routeAnimation) {
+      _routeAnimation?.removeListener(_onRouteAnimationTick);
+      _routeAnimation = nextAnimation;
+      _routeAnimation?.addListener(_onRouteAnimationTick);
+      _onRouteAnimationTick();
+    }
+  }
+
+  void _onRouteAnimationTick() {
+    final Animation<double>? animation = _routeAnimation;
+    final MethodChannel? channel = _channel;
+    if (animation == null || channel == null) return;
+    final double scale = animation.value.clamp(0.0, 1.0);
+    if (_useHcpp) {
+      if ((animation.status == AnimationStatus.reverse || scale < 1.0) && !_exitHandedOff) {
+        _exitHandedOff = true;
+        final bool suppress = NativeVideoExitPolicy.shouldSuppressOf(context);
+        unawaited(
+          channel
+              .invokeMethod<void>('prepareExit', <String, Object>{'durationMs': 420, 'suppress': suppress})
+              .catchError((Object _) {}),
+        );
+        if (mounted) setState(() {});
+        if (!suppress) {
+          // Wait for two Flutter frames after unmounting the PlatformView so
+          // Impeller has rendered and presented Home onto FlutterSurfaceView
+          // before the hardware video layer begins shrinking off 100%.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              final double remaining = (_routeAnimation?.value ?? 0.8).clamp(0.0, 1.0);
+              final int durationMs = (remaining * 500).round().clamp(360, 480);
+              unawaited(
+                _exitChannel
+                    .invokeMethod<void>('begin', <String, Object>{'durationMs': durationMs})
+                    .catchError((Object _) {}),
+              );
+            });
+            WidgetsBinding.instance.scheduleFrame();
+          });
+        }
+      }
+      return;
+    }
+    if (scale < 1.0 && !_lockedForExit) {
+      _lockedForExit = true;
+      unawaited(channel.invokeMethod<void>('lockForExit').catchError((Object _) {}));
+    }
+    final double opacity = _exitOpacityCurve.transform(scale);
+    if ((opacity - _lastAlpha).abs() >= 0.01 || (opacity == 0.0 && _lastAlpha != 0.0)) {
+      _lastAlpha = opacity;
+      unawaited(channel.invokeMethod<void>('setAlpha', opacity).catchError((Object _) {}));
+    }
+  }
+
+  void _syncHcppBounds({
+    required int x,
+    required int y,
+    required int width,
+    required int height,
+    required int viewportWidth,
+    required int viewportHeight,
+  }) {
+    final next = (x, y, width, height, viewportWidth, viewportHeight);
+    if (_lastSentBounds == next) return;
+    _lastSentBounds = next;
+    final MethodChannel? channel = _channel;
+    if (channel == null || _exitHandedOff) return;
+    unawaited(
+      channel
+          .invokeMethod<void>('setBounds', <String, int>{
+            'x': x,
+            'y': y,
+            'width': width,
+            'height': height,
+            'viewportWidth': viewportWidth,
+            'viewportHeight': viewportHeight,
+          })
+          .catchError((Object _) {}),
+    );
   }
 
   /// Follows the attached player's video size, which lays the surface out.
@@ -399,8 +522,25 @@ class _NativeVideoSurfaceHostState extends State<NativeVideoSurfaceHost> {
     final channel = MethodChannel('$_viewType/$id');
     _channel = channel;
     channel.setMethodCallHandler(_onCall);
+    final pendingBounds = _lastSentBounds;
+    if (_useHcpp && pendingBounds != null && !_exitHandedOff) {
+      final (x, y, width, height, viewportWidth, viewportHeight) = pendingBounds;
+      unawaited(
+        channel
+            .invokeMethod<void>('setBounds', <String, int>{
+              'x': x,
+              'y': y,
+              'width': width,
+              'height': height,
+              'viewportWidth': viewportWidth,
+              'viewportHeight': viewportHeight,
+            })
+            .catchError((Object _) {}),
+      );
+    }
     // The surface may already exist; ask for it now that Dart listens.
     unawaited(channel.invokeMethod<void>('sync').catchError((Object _) {}));
+    _onRouteAnimationTick();
   }
 
   Future<dynamic> _onCall(MethodCall call) async {
@@ -417,6 +557,7 @@ class _NativeVideoSurfaceHostState extends State<NativeVideoSurfaceHost> {
 
   @override
   void dispose() {
+    _routeAnimation?.removeListener(_onRouteAnimationTick);
     _output.attached.removeListener(_onAttachedChanged);
     for (final subscription in _sizeSubscriptions) {
       unawaited(subscription.cancel());
@@ -442,48 +583,204 @@ class _NativeVideoSurfaceHostState extends State<NativeVideoSurfaceHost> {
 
   @override
   Widget build(BuildContext context) {
+    if (_useHcpp && _exitHandedOff) {
+      // NativeVideoExitAnimator now owns the SurfaceControl hierarchy and
+      // animates it directly at 60 FPS via Choreographer. Unmounting the
+      // PlatformView lets Flutter render Home underneath at full frame rate.
+      return const SizedBox.shrink();
+    }
+
     final ValueListenable<BoxFit> fitListenable = _watched?.fitListenable ?? const _FixedFit(BoxFit.contain);
+    final Animation<double> routeAnim = _routeAnimation ?? kAlwaysCompleteAnimation;
+    final Widget platformView = PlatformViewLink(
+      viewType: _viewType,
+      surfaceFactory: (context, controller) => AndroidViewSurface(
+        controller: controller as AndroidViewController,
+        gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      ),
+      onCreatePlatformView: (params) {
+        final Map<String, Object> creationParams = <String, Object>{'hcpp': _useHcpp};
+        final AndroidViewController controller = _useHcpp
+            ? PlatformViewsService.initHybridAndroidView(
+                id: params.id,
+                viewType: _viewType,
+                layoutDirection: TextDirection.ltr,
+                creationParams: creationParams,
+                creationParamsCodec: const StandardMessageCodec(),
+              )
+            : PlatformViewsService.initExpensiveAndroidView(
+                id: params.id,
+                viewType: _viewType,
+                layoutDirection: TextDirection.ltr,
+                creationParams: creationParams,
+                creationParamsCodec: const StandardMessageCodec(),
+              );
+        return controller
+          ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+          ..addOnPlatformViewCreatedListener(_onPlatformViewCreated)
+          ..create();
+      },
+    );
+
+    if (_useHcpp) {
+      final double dpr = MediaQuery.devicePixelRatioOf(context);
+      return ValueListenableBuilder<BoxFit>(
+        valueListenable: fitListenable,
+        builder: (context, fit, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            final Size box = constraints.biggest;
+            final Size size = _surfaceSize(constraints, fit);
+            if (box.isFinite && !box.isEmpty && size.isFinite && !size.isEmpty) {
+              final int viewportW = (box.width * dpr).round().clamp(1, 16384);
+              final int viewportH = (box.height * dpr).round().clamp(1, 16384);
+              final int videoW = (size.width * dpr).round().clamp(1, 16384);
+              final int videoH = (size.height * dpr).round().clamp(1, 16384);
+              final int videoX = ((viewportW - videoW) / 2).round();
+              final int videoY = ((viewportH - videoH) / 2).round();
+              _syncHcppBounds(
+                x: videoX,
+                y: videoY,
+                width: videoW,
+                height: videoH,
+                viewportWidth: viewportW,
+                viewportHeight: viewportH,
+              );
+            }
+            // NativeVideoBg inside NativeVideoContainer paints the black room
+            // ground, keeping FlutterSurfaceView transparent so Home appears
+            // immediately once the PlatformView unmounts.
+            return platformView;
+          },
+        ),
+      );
+    }
+
     return ValueListenableBuilder<BoxFit>(
       valueListenable: fitListenable,
       builder: (context, fit, _) => LayoutBuilder(
         builder: (context, constraints) {
-          final Size size = _surfaceSize(constraints, fit);
-          return ClipRect(
-            child: OverflowBox(
-              alignment: Alignment.center,
-              // Must loosen minWidth/minHeight: under Stack(fit: StackFit.expand)
-              // the incoming constraints are tight (e.g. 1920x1080), so leaving
-              // minWidth null inherited 1920 and clamped portrait surfaces
-              // (607.5x1080) back up to full 1920x1080 in release builds.
-              minWidth: 0,
-              minHeight: 0,
-              maxWidth: size.width,
-              maxHeight: size.height,
-              child: SizedBox.fromSize(
-                size: size,
-                child: PlatformViewLink(
-                  viewType: _viewType,
-                  surfaceFactory: (context, controller) => AndroidViewSurface(
-                    controller: controller as AndroidViewController,
-                    gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
-                    hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+          final Size box = constraints.biggest;
+          final Size rawSize = _surfaceSize(constraints, fit);
+          return AnimatedBuilder(
+            animation: routeAnim,
+            child: platformView,
+            builder: (context, child) {
+              final double s = routeAnim.value.clamp(0.0, 1.0);
+              final bool exiting = s < 0.9999;
+              final Size size = exiting && _lastSurfaceSize != null ? _lastSurfaceSize! : rawSize;
+              if (!exiting) _lastSurfaceSize = rawSize;
+
+              final double viewportWidth = box.width;
+              final double viewportHeight = box.height;
+              final double opacity = _exitOpacityCurve.transform(s);
+
+              // Visible surface rect inside the viewport before exit scaling.
+              final double x0 = (viewportWidth - size.width) / 2;
+              final double y0 = (viewportHeight - size.height) / 2;
+              final double vx = x0.clamp(0.0, viewportWidth);
+              final double vy = y0.clamp(0.0, viewportHeight);
+              final double vw = ((x0 + size.width).clamp(0.0, viewportWidth) - vx).clamp(0.0, viewportWidth);
+              final double vh = ((y0 + size.height).clamp(0.0, viewportHeight) - vy).clamp(0.0, viewportHeight);
+
+              final double left = vx * s;
+              final double top = viewportHeight * (1.0 - s) + vy * s;
+              final double width = (vw * s).clamp(1.0, viewportWidth);
+              final double height = (vh * s).clamp(1.0, viewportHeight);
+
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  // Shrinking black room ground (covers letterbox bars for
+                  // portrait streams while leaving the uncovered Home page clear).
+                  if (s > 0.01)
+                    Positioned(
+                      left: 0,
+                      top: viewportHeight * (1.0 - s),
+                      width: viewportWidth * s,
+                      height: viewportHeight * s,
+                      child: ColoredBox(color: Colors.black.withValues(alpha: opacity)),
+                    ),
+                  // Direct layout shrink keeps SurfaceView's Android View bounds
+                  // equal to the shrunken rect, eliminating the full-width
+                  // transparent punch-hole black bar caused by ScaleTransition.
+                  Positioned(
+                    left: left,
+                    top: top,
+                    width: width,
+                    height: height,
+                    child: ClipRect(
+                      child: OverflowBox(
+                        alignment: Alignment.center,
+                        minWidth: 0,
+                        minHeight: 0,
+                        maxWidth: exiting ? width : size.width,
+                        maxHeight: exiting ? height : size.height,
+                        child: SizedBox(
+                          width: exiting ? width : size.width,
+                          height: exiting ? height : size.height,
+                          child: s <= 0.02 ? const SizedBox.shrink() : child,
+                        ),
+                      ),
+                    ),
                   ),
-                  onCreatePlatformView: (params) =>
-                      PlatformViewsService.initExpensiveAndroidView(
-                          id: params.id,
-                          viewType: _viewType,
-                          layoutDirection: TextDirection.ltr,
-                          creationParamsCodec: const StandardMessageCodec(),
-                        )
-                        ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
-                        ..addOnPlatformViewCreatedListener(_onPlatformViewCreated)
-                        ..create(),
-                ),
-              ),
-            ),
+                ],
+              );
+            },
           );
         },
       ),
+    );
+  }
+}
+
+/// Tells [NativeVideoSurfaceHost] whether an opaque Flutter screen (offline,
+/// failure overlay, audio-only cover, or no decoded picture yet) is replacing
+/// the live video so the hardware exit animator yields to the Flutter overlay.
+class NativeVideoExitPolicy extends InheritedWidget {
+  const NativeVideoExitPolicy({
+    super.key,
+    required this.shouldSuppressVideoOnExit,
+    required super.child,
+  });
+
+  final bool Function() shouldSuppressVideoOnExit;
+
+  static bool shouldSuppressOf(BuildContext context) {
+    final NativeVideoExitPolicy? policy = context.getInheritedWidgetOfExactType<NativeVideoExitPolicy>();
+    return policy?.shouldSuppressVideoOnExit() ?? false;
+  }
+
+  @override
+  bool updateShouldNotify(NativeVideoExitPolicy oldWidget) =>
+      shouldSuppressVideoOnExit != oldWidget.shouldSuppressVideoOnExit;
+}
+
+/// Applies the live-room shrink-to-bottom-left exit transition to pure Flutter
+/// overlays when [NativeVideoOutput.active] is true.
+///
+/// In native-surface mode `LivePlayRoute` skips wrapping the whole route in
+/// `ScaleTransition` so Android's `SurfaceView` does not punch a full-width
+/// black hole through Home. [NativeVideoSurfaceHost] shrinks the video layer
+/// directly, while this widget shrinks the Flutter overlays (danmaku, HUD,
+/// offline/failure screens, audio-only cover, side panels) in lockstep.
+class NativeExitOverlayTransition extends StatelessWidget {
+  const NativeExitOverlayTransition({super.key, required this.child});
+
+  static final Animatable<double> _exitOpacityTween = CurveTween(
+    curve: const Interval(0, 0.20, curve: Curves.easeInOut),
+  );
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!NativeVideoOutput.active) return child;
+    final Animation<double>? routeAnim = ModalRoute.of(context)?.animation;
+    if (routeAnim == null) return child;
+    return FadeTransition(
+      opacity: routeAnim.drive(_exitOpacityTween),
+      child: ScaleTransition(scale: routeAnim, alignment: Alignment.bottomLeft, child: child),
     );
   }
 }

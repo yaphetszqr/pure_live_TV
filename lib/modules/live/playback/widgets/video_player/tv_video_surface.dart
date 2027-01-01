@@ -1,4 +1,5 @@
 import 'package:pure_live/player/index.dart';
+import 'package:pure_live/player/native/native_video_output.dart';
 import 'package:rxdart/rxdart.dart';
 import 'package:pure_live/exports/package_export.dart';
 import 'package:pure_live/modules/live/playback/models/live_play_args.dart';
@@ -147,7 +148,7 @@ class _TvVideoSurfaceState extends ConsumerState<TvVideoSurface> {
     // throwing "A ValueNotifier<int?> was used after being disposed".
     final Widget video = manager != null
         ? manager.getVideoWidget(state.fitIndex, fitList: kLivePlayFitList)
-        : const ColoredBox(color: Colors.black);
+        : const NativeExitOverlayTransition(child: ColoredBox(color: Colors.black));
 
     // Audio-only mode: the picture is replaced by the room panel, but the video
     // widget is only hidden, never unmounted — tearing it down disposes the
@@ -171,72 +172,65 @@ class _TvVideoSurfaceState extends ConsumerState<TvVideoSurface> {
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  Offstage(offstage: audioOnly, child: video),
-                  if (audioOnly) AudioOnlySurface(room: state.room),
+                  NativeVideoExitPolicy(
+                    shouldSuppressVideoOnExit: () =>
+                        showError || state.isOffline || audioOnly || !manager.hasPicture,
+                    child: Offstage(offstage: audioOnly, child: video),
+                  ),
+                  if (audioOnly) NativeExitOverlayTransition(child: AudioOnlySurface(room: state.room)),
                 ],
               );
             },
           );
 
-    final children = <Widget>[
-      // The video area is NOT a d-pad node any more: the whole player is key
-      // handled by [LivePlayPage], exactly like the reference player. Keys reach
-      // it through the page-level [Focus], so nothing here competes for focus.
-      Stack(
-        fit: StackFit.expand,
-        children: [
-          videoLayer,
-          DanmakuOverlay(args: widget.args),
-          // The loading overlay covers both the initial start and every
-          // later moment the surface provably has no picture: a source
-          // opening, a line switch, an engine switch. The availability
-          // stream comes from the player facade.
-          //
-          // Both signals must agree before a spinner is drawn: the state
-          // has to still be waiting (detail loading / opening / buffering)
-          // AND the surface must actually have no frame. media_core keeps
-          // `opening` until its playback verification passes, which on a
-          // slow source lands seconds after the first frame is already on
-          // screen - keying the spinner on the state alone pinned the buffering label
-          // over a picture that was playing.
-          if (manager != null)
-            StreamBuilder<bool>(
-              stream: manager.onPictureAvailable,
-              initialData: manager.hasPicture,
-              builder: (context, pictureSnapshot) {
-                final bool noPicture = !(pictureSnapshot.data ?? true);
-                final bool waiting = loadingDetail || (showLoading && noPicture);
+    final overlayChildren = <Widget>[
+      DanmakuOverlay(args: widget.args),
+      // The loading overlay covers both the initial start and every
+      // later moment the surface provably has no picture: a source
+      // opening, a line switch, an engine switch. The availability
+      // stream comes from the player facade.
+      //
+      // Both signals must agree before a spinner is drawn: the state
+      // has to still be waiting (detail loading / opening / buffering)
+      // AND the surface must actually have no frame. media_core keeps
+      // `opening` until its playback verification passes, which on a
+      // slow source lands seconds after the first frame is already on
+      // screen - keying the spinner on the state alone pinned the buffering label
+      // over a picture that was playing.
+      if (manager != null)
+        StreamBuilder<bool>(
+          stream: manager.onPictureAvailable,
+          initialData: manager.hasPicture,
+          builder: (context, pictureSnapshot) {
+            final bool noPicture = !(pictureSnapshot.data ?? true);
+            final bool waiting = loadingDetail || (showLoading && noPicture);
 
-                if (showError || state.isOffline || !waiting) {
-                  return const SizedBox.shrink();
-                }
+            if (showError || state.isOffline || !waiting) {
+              return const SizedBox.shrink();
+            }
 
-                return Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      tvInlineLoading(context, size: 36.ts(context)),
-                      SizedBox(height: 12.ts(context)),
-                      Text(
-                        loadingDetail ? i18n('ui_loading_room_info') : i18n('ui_buffering'),
-                        style: AppTextStyles.t16.copyWith(
-                          fontWeight: FontWeight.w500,
-                          color: tvTheme.secondaryTextColor,
-                        ),
-                      ),
-                    ],
+            return Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  tvInlineLoading(context, size: 36.ts(context)),
+                  SizedBox(height: 12.ts(context)),
+                  Text(
+                    loadingDetail ? i18n('ui_loading_room_info') : i18n('ui_buffering'),
+                    style: AppTextStyles.t16.copyWith(
+                      fontWeight: FontWeight.w500,
+                      color: tvTheme.secondaryTextColor,
+                    ),
                   ),
-                );
-              },
-            ),
-          // Room info, the channel toast and the failure overlay are painted by
-          // the outer stack, above this one: see [_RoomInfoBar].
-        ],
-      ),
+                ],
+              ),
+            );
+          },
+        ),
     ];
 
     if (showError) {
-      children.add(
+      overlayChildren.add(
         Positioned.fill(
           child: PlaybackFailureOverlay(
             message: state.errorMessage ?? i18n('multiview_play_failed'),
@@ -246,11 +240,11 @@ class _TvVideoSurfaceState extends ConsumerState<TvVideoSurface> {
         ),
       );
     } else if (state.isOffline) {
-      children.add(Positioned.fill(child: NotLivingVideoWidget(args: widget.args)));
+      overlayChildren.add(Positioned.fill(child: NotLivingVideoWidget(args: widget.args)));
     } else if (state.showControls) {
       // Flush to the bottom edge: the bar's own black band is the anchor, and
       // floating it above the edge left a strip of live picture under it.
-      children.add(Positioned(left: 0, right: 0, bottom: 0, child: VideoControllerPanel(args: widget.args)));
+      overlayChildren.add(Positioned(left: 0, right: 0, bottom: 0, child: VideoControllerPanel(args: widget.args)));
     }
 
     // Room info and the channel toast paint last, above whichever overlay is up.
@@ -264,7 +258,7 @@ class _TvVideoSurfaceState extends ConsumerState<TvVideoSurface> {
     if (room != null &&
         !state.isOffline &&
         (state.showRoomInfo || state.showControls || state.fetchingDetail || showError)) {
-      children.add(
+      overlayChildren.add(
         Positioned(
           left: 0,
           right: 0,
@@ -283,7 +277,7 @@ class _TvVideoSurfaceState extends ConsumerState<TvVideoSurface> {
         ),
       );
     } else if (state.showChannelBanner) {
-      children.add(
+      overlayChildren.add(
         Positioned(
           left: 0,
           right: 0,
@@ -299,7 +293,19 @@ class _TvVideoSurfaceState extends ConsumerState<TvVideoSurface> {
     // stream. A switch in progress is still reported — by the bar's own pill,
     // whose glyph turns into a ring while it applies.
 
-    return Stack(fit: StackFit.expand, children: children);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // The video area is NOT a d-pad node any more: the whole player is key
+        // handled by [LivePlayPage], exactly like the reference player. Keys
+        // reach it through the page-level [Focus], so nothing here competes for
+        // focus.
+        videoLayer,
+        NativeExitOverlayTransition(
+          child: Stack(fit: StackFit.expand, children: overlayChildren),
+        ),
+      ],
+    );
   }
 }
 

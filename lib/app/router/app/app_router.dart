@@ -12,6 +12,7 @@ import 'package:pure_live/core/widgets/tv_focus_restorer.dart';
 import 'package:pure_live/core/models/live_room/live_room.dart';
 import 'package:pure_live/services/startup/startup_controller.dart';
 import 'package:pure_live/app/router/observers/wallpaper_route_observer.dart';
+import 'package:pure_live/player/native/native_video_output.dart';
 import 'package:pure_live/services/background_config/remote/background_catalog.dart';
 import 'package:pure_live/features/settings/pages/app_update_page.dart';
 import 'package:pure_live/features/settings/pages/app_download_page.dart';
@@ -155,6 +156,35 @@ class LivePlayRoute extends GoRouteData with $LivePlayRoute {
   /// `state.extra as Object?` is the no-op cast the analyzer flags in the
   /// generated file.
   final Object $extra;
+
+  static const Curve exitOpacityCurve = Interval(0, 0.20, curve: Curves.easeInOut);
+
+  static final Animatable<double> _exitOpacityTween = CurveTween(curve: exitOpacityCurve);
+
+  @override
+  Page<void> buildPage(BuildContext context, GoRouterState state) {
+    return CustomTransitionPage<void>(
+      key: state.pageKey,
+      name: state.name,
+      restorationId: state.pageKey.value,
+      transitionDuration: Duration.zero,
+      reverseTransitionDuration: const Duration(milliseconds: 500),
+      child: build(context, state),
+      transitionsBuilder: (context, animation, secondaryAnimation, child) {
+        // Native Android SurfaceView punches a transparent hole matching its
+        // unscaled View layout width, so ScaleTransition over it leaves a black
+        // bar across the right side of the screen. In native-surface mode
+        // NativeVideoSurfaceHost shrinks its own layout bounds directly instead.
+        if (NativeVideoOutput.active) return child;
+        // Pop runs from 1 to 0. Shrink steadily and keep the picture
+        // fully opaque until it reaches 20% of the screen width.
+        return FadeTransition(
+          opacity: animation.drive(_exitOpacityTween),
+          child: ScaleTransition(scale: animation, alignment: Alignment.bottomLeft, child: child),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context, GoRouterState state) {

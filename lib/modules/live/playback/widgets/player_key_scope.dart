@@ -36,6 +36,7 @@ class _PlayerKeyScopeState extends ConsumerState<PlayerKeyScope> {
   static const Duration _doubleClickWindow = Duration(milliseconds: 500);
 
   final FocusNode _focusNode = FocusNode(debugLabel: 'live_play/keys');
+  ModalRoute<dynamic>? _route;
   int _lastLeftTapAt = 0;
   Timer? _leftTapTimer;
 
@@ -48,11 +49,30 @@ class _PlayerKeyScopeState extends ConsumerState<PlayerKeyScope> {
   /// The window rapid presses have to accumulate within.
   static const Duration _channelDebounceWindow = Duration(milliseconds: 300);
 
+  bool get _isCurrentRoute => _route?.isCurrent ?? true;
+
+  @override
+  void initState() {
+    super.initState();
+    // Re-entering the same room during its exit transition reuses the live
+    // controller; restore audio and overlays if it was muted on the way out.
+    ref.read(livePlayControllerProvider(widget.args).notifier).cancelExit();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
   @override
   void dispose() {
     _leftTapTimer?.cancel();
     _channelDebounce?.cancel();
     _focusNode.dispose();
+    // media_kit's Video widget disables wakelock on dispose; if a newer room
+    // opened before this exit transition finished, re-arm its wake lock.
+    Future<void>.microtask(LivePlayController.reassertWakeLockIfActive);
     super.dispose();
   }
 
@@ -67,6 +87,10 @@ class _PlayerKeyScopeState extends ConsumerState<PlayerKeyScope> {
 
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
+    // Ignore keys once this route is covered or popping — focus stripping runs
+    // on the next frame, so a key on the pop frame would otherwise re-arm the
+    // channel debounce timer after `didPop` cleared it.
+    if (!_isCurrentRoute) return KeyEventResult.ignored;
 
     final state = ref.read(livePlayControllerProvider(widget.args));
     final controller = ref.read(livePlayControllerProvider(widget.args).notifier);
@@ -156,7 +180,7 @@ class _PlayerKeyScopeState extends ConsumerState<PlayerKeyScope> {
   void _commitChannelSwitch() {
     final int delta = _pendingChannelDelta;
     _pendingChannelDelta = 0;
-    if (delta == 0 || !mounted) return;
+    if (delta == 0 || !mounted || !_isCurrentRoute) return;
 
     final controller = ref.read(livePlayControllerProvider(widget.args).notifier);
     final rooms = controller.channelRooms;
@@ -201,6 +225,15 @@ class _PlayerKeyScopeState extends ConsumerState<PlayerKeyScope> {
     }
   }
 
+  void _cancelPendingInputTimers() {
+    _channelDebounce?.cancel();
+    _channelDebounce = null;
+    _pendingChannelDelta = 0;
+    _leftTapTimer?.cancel();
+    _leftTapTimer = null;
+    _lastLeftTapAt = 0;
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopScope(
@@ -210,7 +243,14 @@ class _PlayerKeyScopeState extends ConsumerState<PlayerKeyScope> {
       // remote feel unpredictable.
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
+        if (didPop) {
+          // The outgoing page stays mounted during its exit animation.
+          // Drop queued input timers and silence audio immediately so nothing
+          // fires against the page underneath.
+          _cancelPendingInputTimers();
+          ref.read(livePlayControllerProvider(widget.args).notifier).beginExit();
+          return;
+        }
         final state = ref.read(livePlayControllerProvider(widget.args));
         final controller = ref.read(livePlayControllerProvider(widget.args).notifier);
         if (state.showSidePanel) {

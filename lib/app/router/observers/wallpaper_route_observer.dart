@@ -21,11 +21,17 @@ import 'package:pure_live/services/settings/settings.dart';
 final WallpaperRouteObserver wallpaperRouteObserver = WallpaperRouteObserver();
 
 class WallpaperRouteObserver extends NavigatorObserver {
+  WallpaperRouteObserver({this.onSync});
+
   /// Route name (not path) of the player page.
   ///
   /// Must match the `name:` of the `GoRoute` that hosts the page.
   static const String livePlayRouteName = AppRoutes.kLivePlayName;
 
+  /// Optional test hook overriding the background-service call.
+  final void Function(bool suspended)? onSync;
+
+  final Set<Route<dynamic>> _liveRoutes = <Route<dynamic>>{};
   bool _suspended = false;
 
   bool _isLiveRoute(Route<dynamic>? route) => route?.settings.name == livePlayRouteName;
@@ -33,6 +39,11 @@ class WallpaperRouteObserver extends NavigatorObserver {
   void _sync(bool suspended) {
     if (_suspended == suspended) return;
     _suspended = suspended;
+    final hook = onSync;
+    if (hook != null) {
+      hook(suspended);
+      return;
+    }
     try {
       unawaited(SettingsService.to.bg.setPlaybackActive(suspended));
     } catch (_) {
@@ -41,19 +52,35 @@ class WallpaperRouteObserver extends NavigatorObserver {
     }
   }
 
+  void _release(Route<dynamic> route) {
+    _liveRoutes.remove(route);
+    _sync(_liveRoutes.isNotEmpty);
+  }
+
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    if (_isLiveRoute(route)) _sync(true);
+    if (_isLiveRoute(route)) {
+      _liveRoutes.add(route);
+      _sync(true);
+    }
   }
 
   @override
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    if (_isLiveRoute(route)) _sync(false);
+    if (!_isLiveRoute(route)) return;
+    // Keep the video wallpaper paused until the shrinking room unmounts and
+    // releases its decoder, avoiding concurrent hardware decoders and flicker
+    // when the viewer re-enters a room mid-exit.
+    if (route is TransitionRoute<dynamic> && route.animation?.status == AnimationStatus.reverse) {
+      unawaited(route.completed.whenComplete(() => _release(route)));
+      return;
+    }
+    _release(route);
   }
 
   @override
   void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    if (_isLiveRoute(route)) _sync(false);
+    if (_isLiveRoute(route)) _release(route);
   }
 
   @override
@@ -61,8 +88,10 @@ class WallpaperRouteObserver extends NavigatorObserver {
     // Channel switching uses replace, so both routes are the player page:
     // `_sync(true)` is a no-op and the wallpaper stays suspended across the
     // handover instead of flickering.
+    if (_isLiveRoute(oldRoute)) _liveRoutes.remove(oldRoute);
+    if (_isLiveRoute(newRoute)) _liveRoutes.add(newRoute!);
     if (_isLiveRoute(newRoute) || _isLiveRoute(oldRoute)) {
-      _sync(_isLiveRoute(newRoute));
+      _sync(_liveRoutes.isNotEmpty);
     }
   }
 }

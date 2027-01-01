@@ -502,6 +502,11 @@ final class LivePlayerFacade {
 
   bool _disposed = false;
 
+  /// Monotonically bumped by every `play`, `playRequest`, and `close` so a
+  /// stale teardown from an outgoing route cannot wipe the newly bound handle,
+  /// subscriptions, or source relays of a room that opened before it finished.
+  int _sessionGeneration = 0;
+
   // ---------------------------------------------------------------------------
   // Last playback request
   // ---------------------------------------------------------------------------
@@ -737,6 +742,8 @@ final class LivePlayerFacade {
       throw ArgumentError('Remote playback source is empty');
     }
 
+    final int generation = ++_sessionGeneration;
+
     // Reset per session: the previous room's dummy verdict must not carry
     // over while the first frame of this one is still pending.
     _currentPlatform = room?.platform;
@@ -752,6 +759,7 @@ final class LivePlayerFacade {
         roomId: room.roomId,
         roomHeaders: room.httpHeaders,
       );
+      if (_disposed || generation != _sessionGeneration) return;
     }
 
     final urls = <String>[
@@ -764,6 +772,7 @@ final class LivePlayerFacade {
     // A new request replaces the old lines, so the relays that served them are
     // retired first; the sources of this request get their own.
     await _closeSourceRelays();
+    if (_disposed || generation != _sessionGeneration) return;
 
     // Pin the engine the user chose: the explicit preference cannot lose a
     // tie-break. Close/play ordering is the controller queue's job now.
@@ -776,6 +785,7 @@ final class LivePlayerFacade {
       ),
       title: room?.title,
     );
+    if (_disposed || generation != _sessionGeneration) return;
 
     // Remember the complete request before opening it.
     //
@@ -784,6 +794,7 @@ final class LivePlayerFacade {
     _lastRequest = request;
 
     await _controller.play(request, preferredBackend: startBackend);
+    if (_disposed || generation != _sessionGeneration) return;
 
     // The controller creates the handle during open(). Bind whatever is
     // current after the queued task settled.
@@ -792,10 +803,12 @@ final class LivePlayerFacade {
     // Apply the audio-only preference to the freshly bound adapter; the
     // controller remembers it and re-applies it across engine switches.
     await setAudioOnly(SettingsService.to.playerState.audioOnly);
+    if (_disposed || generation != _sessionGeneration) return;
 
     if (room != null) {
       await setVolume(1.0);
     }
+    if (_disposed || generation != _sessionGeneration) return;
 
     // Some adapters can replace their handle during the open/recovery path.
     // Check once more after all adapter configuration has completed.
@@ -836,9 +849,12 @@ final class LivePlayerFacade {
   /// Stops playback and releases the player.
   Future<void> close() async {
     if (_disposed) return;
+    final int generation = ++_sessionGeneration;
     VideoStallProbe.instance.stop();
     await _controller.close();
+    if (_disposed || generation != _sessionGeneration) return;
     await _closeSourceRelays();
+    if (_disposed || generation != _sessionGeneration) return;
     _boundHandle = null;
     _adapterBuffering = false;
     _playingSubject.add(false);
@@ -967,13 +983,17 @@ final class LivePlayerFacade {
   Future<void> playRequest(LiveSourceRequest request) async {
     if (_disposed) return;
 
+    final int generation = ++_sessionGeneration;
+
     _lastRequest = request;
 
     await _controller.play(request, preferredBackend: _backendIdOf(preferredEngine));
+    if (_disposed || generation != _sessionGeneration) return;
 
     _bindCurrentHandle();
 
     await setAudioOnly(SettingsService.to.playerState.audioOnly);
+    if (_disposed || generation != _sessionGeneration) return;
 
     _bindCurrentHandle();
   }
@@ -1057,12 +1077,12 @@ final class LivePlayerFacade {
           return KeyedSubtree(key: ValueKey('${videoKey.value}_${adapter.id}'), child: _buildAdapterView(adapter));
         },
     );
-    return Container(
-      color: Colors.black,
-      child: native
-          ? Stack(fit: StackFit.expand, children: [const NativeVideoSurfaceHost(), adapterView])
-          : adapterView,
-    );
+    if (native) {
+      // NativeVideoSurfaceHost paints its own shrinking black room ground so
+      // the uncovered Home page stays transparent around it during exit.
+      return Stack(fit: StackFit.expand, children: [const NativeVideoSurfaceHost(), adapterView]);
+    }
+    return Container(color: Colors.black, child: adapterView);
   }
 
   /// Builds the live surface of [adapter].

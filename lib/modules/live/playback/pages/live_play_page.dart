@@ -1,5 +1,6 @@
 import 'package:dpad/dpad.dart';
 import 'package:pure_live/exports/package_export.dart';
+import 'package:pure_live/player/native/native_video_output.dart';
 import 'package:pure_live/modules/live/playback/player_panel_layout.dart';
 import 'package:pure_live/modules/live/playback/models/live_play_args.dart';
 import 'package:pure_live/modules/live/playback/states/live_play_state.dart';
@@ -30,7 +31,9 @@ class LivePlayPage extends ConsumerWidget {
     return PlayerKeyScope(
       args: args,
       child: Scaffold(
-        backgroundColor: Colors.black,
+        // In native SurfaceView mode, NativeVideoSurfaceHost paints the
+        // shrinking black backdrop itself so Home stays visible around it.
+        backgroundColor: NativeVideoOutput.active ? Colors.transparent : Colors.black,
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -41,34 +44,41 @@ class LivePlayPage extends ConsumerWidget {
             // The panel overlays the video instead of sitting beside it: playback
             // keeps the whole screen and the danmaku keep their geometry.
             if (state.showSidePanel)
-              Positioned(
-                top: 24.sp,
-                bottom: 24.sp,
-                left: PlayerPanelLayout.isLeft ? PlayerPanelLayout.offset.ts(context) : null,
-                right: PlayerPanelLayout.isLeft ? null : PlayerPanelLayout.offset.ts(context),
-                // The frame tracks the same text factor the panels inside size
-                // themselves by (400 design px at 100%): a fixed frame clipped
-                // an enlarged panel's rows instead of growing with them.
-                width: 400.ts(context),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(20.ts(context)),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: tvTheme.backgroundColor.withValues(alpha: 0.92),
-                      borderRadius: BorderRadius.circular(20.ts(context)),
-                      border: Border.all(color: tvTheme.focusColor.withValues(alpha: 0.35)),
-                    ),
-                    child: DpadRegion(
-                      // Each panel remembers its own focus and returns to the previous row.
-                      memoryKey: 'live_play/side-panel/${state.panel?.name ?? 'none'}',
-                      child: _SidePanel(
-                        state: state,
-                        controller: controller,
-                        args: args,
-                        onTogglePanel: controller.toggleSidePanel,
+              NativeExitOverlayTransition(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned(
+                      top: 24.sp,
+                      bottom: 24.sp,
+                      left: PlayerPanelLayout.isLeft ? PlayerPanelLayout.offset.ts(context) : null,
+                      right: PlayerPanelLayout.isLeft ? null : PlayerPanelLayout.offset.ts(context),
+                      // The frame tracks the same text factor the panels inside size
+                      // themselves by (400 design px at 100%): a fixed frame clipped
+                      // an enlarged panel's rows instead of growing with them.
+                      width: 400.ts(context),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(20.ts(context)),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: tvTheme.backgroundColor.withValues(alpha: 0.92),
+                            borderRadius: BorderRadius.circular(20.ts(context)),
+                            border: Border.all(color: tvTheme.focusColor.withValues(alpha: 0.35)),
+                          ),
+                          child: DpadRegion(
+                            // Each panel remembers its own focus and returns to the previous row.
+                            memoryKey: 'live_play/side-panel/${state.panel?.name ?? 'none'}',
+                            child: _SidePanel(
+                              state: state,
+                              controller: controller,
+                              args: args,
+                              onTogglePanel: controller.toggleSidePanel,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
               ),
           ],
