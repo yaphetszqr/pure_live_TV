@@ -86,7 +86,7 @@ class TxtParser {
       if (!uri.hasScheme) return false;
 
       final scheme = uri.scheme.toLowerCase();
-      return const ['http', 'https', 'rtmp', 'rtsp', 'udp', 'mms', 'p2p'].contains(scheme);
+      return const ['http', 'https', 'rtmp', 'rtsp', 'rtp', 'udp', 'mms', 'p2p'].contains(scheme);
     } catch (_) {
       return false;
     }

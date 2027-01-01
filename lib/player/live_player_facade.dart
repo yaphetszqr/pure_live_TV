@@ -13,6 +13,7 @@ import '../services/settings/settings.dart';
 import 'core/playback_header_resolver.dart';
 import 'core/flv_legacy_hevc_relay.dart';
 import 'core/flv_splice_relay.dart';
+import 'core/multicast_relay.dart';
 import 'core/owned_input_opener.dart';
 import 'core/playback_proxy_policy.dart';
 import 'core/dummy_video_policy.dart';
@@ -85,6 +86,11 @@ final class LivePlayerFacade {
   /// engine-fallback resolver hands over fresh URLs.
   Map<String, String> _lastHeaders = const <String, String>{};
 
+  /// Original un-intercepted URLs of the active request, kept so engine
+  /// switches can rebuild loopback relays for the target backend when no
+  /// recovery URLs are returned.
+  List<String> _lastRawUrls = const <String>[];
+
   /// CDNs observed serving legacy "codec id 12" HEVC FLV.
   ///
   /// The bundled libmpv ships FFmpeg 7.1, which only learned that spelling in
@@ -107,6 +113,10 @@ final class LivePlayerFacade {
   /// Splicers started for sources whose URL lease ends mid-playback. Same
   /// lifetime rule as [_sourceRelays], for the same reason.
   final List<FlvSpliceRelay> _spliceRelays = <FlvSpliceRelay>[];
+
+  /// Multicast/RTP loopback relays started for IPTV sources of the current
+  /// request. Same lifetime rule as [_sourceRelays].
+  final List<MulticastRelay> _multicastRelays = <MulticastRelay>[];
 
   /// Whether this request routes its loopback lines through the owned
   /// custom-input channel.
@@ -148,6 +158,40 @@ final class LivePlayerFacade {
     final spliced = await _interceptLeasedSource(source, lines, owns: owns);
 
     if (spliced != null) return spliced;
+
+    if (MulticastRelay.appliesTo(url)) {
+      if (owns) {
+        return _ownedSource(source, () async {
+          try {
+            final relay = await MulticastRelay.start(url);
+            _multicastRelays.add(relay);
+            return OwnedInputLease(
+              relay.inputUri,
+              // 4K 50fps HEVC IPTV runs at 35-50 Mbps with PAT/PMT every ~1s
+              // and GOPs every ~2s (~10 MB). TsStartAligner delivers PAT+PMT+
+              // Keyframe at byte 0 so probing normally finishes in <50ms, while
+              // the larger ceiling prevents vid=no if alignment ever times out.
+              mpvProperties: const <String, String>{
+                'demuxer-lavf-probesize': '16777216',
+                'demuxer-lavf-analyzeduration': '4',
+              },
+              onClose: relay.close,
+            );
+          } catch (error) {
+            debugPrint('MulticastRelay start failed: $error');
+            return OwnedInputLease(source.uri, onClose: () async {});
+          }
+        });
+      }
+      try {
+        final relay = await MulticastRelay.start(url);
+        _multicastRelays.add(relay);
+        return source.copyWith(uri: relay.inputUri, headers: null);
+      } catch (error) {
+        debugPrint('MulticastRelay start failed: $error');
+        return source;
+      }
+    }
 
     if (!FlvLegacyHevcRelay.appliesTo(url, hostSuffixes: _legacyHevcFlvHosts)) {
       return source;
@@ -305,9 +349,11 @@ final class LivePlayerFacade {
   Future<void> _closeSourceRelays() async {
     final relays = List<FlvLegacyHevcRelay>.of(_sourceRelays);
     final splicers = List<FlvSpliceRelay>.of(_spliceRelays);
+    final multicasts = List<MulticastRelay>.of(_multicastRelays);
 
     _sourceRelays.clear();
     _spliceRelays.clear();
+    _multicastRelays.clear();
 
     for (final relay in relays) {
       await relay.close();
@@ -315,6 +361,10 @@ final class LivePlayerFacade {
 
     for (final splicer in splicers) {
       await splicer.close();
+    }
+
+    for (final multicast in multicasts) {
+      await multicast.close();
     }
   }
 
@@ -335,24 +385,39 @@ final class LivePlayerFacade {
     }
 
     final legacyHevc = urls.any((url) => FlvLegacyHevcRelay.appliesTo(url, hostSuffixes: _legacyHevcFlvHosts));
+    if (legacyHevc) return BackendIds.mediaKit;
 
-    return legacyHevc ? BackendIds.mediaKit : preferred;
+    // Carrier 4K IPTV multicast streams are 50fps 10-bit HEVC (~40-50 Mbps),
+    // which IJK's FFmpeg 4.0 drops to CPU software decoding (pegging all cores
+    // and overflowing buffers). Start on media_kit for hardware MediaCodec
+    // decoding while still honouring explicit manual engine switches.
+    if (preferred == BackendIds.fijk && urls.any(MulticastRelay.appliesTo)) {
+      return BackendIds.mediaKit;
+    }
+
+    return preferred;
   }
 
   Future<List<PlayerSource>> _refreshEngineFallbackSources(String nextEngine, List<PlayerSource> currentSources) async {
     final resolver = onEngineFallbackUrls;
+    final urls = resolver == null ? const <String>[] : await resolver(nextEngine);
 
-    if (resolver == null) {
-      return const <PlayerSource>[];
+    if (urls.isNotEmpty) {
+      await _closeSourceRelays();
+      return _interceptSources(LiveSourceRequest.fromUrls(urls, headers: _lastHeaders).sources, backend: nextEngine);
     }
 
-    final urls = await resolver(nextEngine);
-
-    if (urls.isEmpty) {
-      return const <PlayerSource>[];
+    // Re-intercept raw URLs when switching engines on relayed sources so the
+    // new backend gets a fresh loopback URI (or owned recipe) compatible with it.
+    if (_lastRawUrls.any(MulticastRelay.appliesTo)) {
+      await _closeSourceRelays();
+      return _interceptSources(
+        LiveSourceRequest.fromUrls(_lastRawUrls, headers: _lastHeaders).sources,
+        backend: nextEngine,
+      );
     }
 
-    return _interceptSources(LiveSourceRequest.fromUrls(urls, headers: _lastHeaders).sources, backend: nextEngine);
+    return const <PlayerSource>[];
   }
 
   late final LivePlaybackController _controller;
@@ -694,6 +759,7 @@ final class LivePlayerFacade {
     ];
 
     _lastHeaders = effectiveHeaders;
+    _lastRawUrls = urls;
 
     // A new request replaces the old lines, so the relays that served them are
     // retired first; the sources of this request get their own.
@@ -856,6 +922,7 @@ final class LivePlayerFacade {
     // new engine fails on an expired signature before playback even
     // starts. An empty or failed refresh keeps the existing lines.
     final refresh = onEngineFallbackUrls;
+    var refreshed = false;
 
     if (refresh != null) {
       try {
@@ -873,10 +940,24 @@ final class LivePlayerFacade {
             ),
             title: request.title,
           );
+          refreshed = true;
         }
       } catch (_) {
         // Keep the remembered request; the sweep reports the failure.
       }
+    }
+
+    // close() above retired any active multicast relay; rebuild it for the new
+    // engine when no fresh lines were supplied.
+    if (!refreshed && _lastRawUrls.any(MulticastRelay.appliesTo)) {
+      final currentTitle = request?.title;
+      request = LiveSourceRequest(
+        sources: await _interceptSources(
+          LiveSourceRequest.fromUrls(_lastRawUrls, headers: _lastHeaders, title: currentTitle).sources,
+          backend: _backendIdOf(engine),
+        ),
+        title: currentTitle,
+      );
     }
 
     await playRequest(request!);

@@ -91,6 +91,16 @@ class AppDatabase extends _$AppDatabase {
 
   // --- Provider queries ---
 
+  Stream<List<Provider>> watchEnabledProviders() => (select(providers)
+        ..where((t) => t.enabled.equals(true))
+        ..orderBy([(t) => OrderingTerm.asc(t.sortOrder), (t) => OrderingTerm.asc(t.createdAt)]))
+      .watch();
+
+  Stream<List<Channel>> watchVisibleChannels(String providerId) => (select(channels)
+        ..where((t) => t.providerId.equals(providerId) & t.hidden.equals(false))
+        ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
+      .watch();
+
   Future<List<Provider>> getAllProviders() => select(providers).get();
 
   Future<Provider?> getProviderById(String id) {

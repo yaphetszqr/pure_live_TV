@@ -49,7 +49,10 @@ class AppSettingsController extends _$AppSettingsController {
       audienceMetricMigration: HivePrefUtil.getInt('audienceMetricMigration') ?? 0,
       enableMultiView: HivePrefUtil.getBool('enableMultiView') ?? true,
       enableNewWindowPlay: HivePrefUtil.getBool('enableNewWindowPlay') ?? true,
-      savedMenuIds: HivePrefUtil.getStringList('savedMenuIds') ?? [],
+      savedMenuIds: _readMenuIds(
+        HivePrefUtil.getStringList('savedMenuIds') ?? [],
+        HivePrefUtil.getBool('hasIptvMenu') ?? false,
+      ),
       sidebarExpanded: HivePrefUtil.getBool('sidebarExpanded') ?? false,
     );
   }
@@ -65,11 +68,20 @@ class AppSettingsController extends _$AppSettingsController {
   /// in the default order".
   static List<String> normalizeMenuIds(List<String> ids) {
     final known = HomeMenu.defaultOrder;
-    final result = <String>[for (final id in ids) if (known.contains(id)) id];
-    for (final id in known) {
-      if (!result.contains(id)) result.add(id);
+    final result = ids.where(known.contains).toSet().toList();
+    return result.isEmpty ? known : result;
+  }
+
+  // Only legacy lists need the new destination inserted. Re-adding missing
+  // entries on every read would undo the visibility switches.
+  static List<String> _readMenuIds(List<String> ids, bool hasIptvMenu) {
+    if (ids.isEmpty) return const [];
+    final menus = normalizeMenuIds(ids);
+    if (!hasIptvMenu && !menus.contains(HomeMenu.iptv.id)) {
+      final hot = menus.indexOf(HomeMenu.hot.id);
+      menus.insert(hot < 0 ? menus.length : hot + 1, HomeMenu.iptv.id);
     }
-    return result;
+    return menus;
   }
 
   /// Repairs a stored or imported platform list: trimmed, lower-cased and
@@ -148,10 +160,12 @@ class AppSettingsController extends _$AppSettingsController {
       reorderIds(ids, menuId, targetIndex);
 
   void toggleMenuVisibility(String menuId, bool visible) {
-    final ids = List<String>.from(state.savedMenuIds);
+    if (HomeMenu.fromId(menuId) == null) return;
+    final ids = _visibleMenuIds().toList();
     if (visible) {
       if (!ids.contains(menuId)) ids.add(menuId);
     } else {
+      if (ids.length <= 1) return;
       ids.remove(menuId);
     }
     update(state.copyWith(savedMenuIds: ids));
@@ -167,6 +181,7 @@ class AppSettingsController extends _$AppSettingsController {
     HivePrefUtil.setBool('enableFullScreenDefault', state.enableFullScreenDefault);
     HivePrefUtil.setBool('showSplashPage', state.showSplashPage);
     HivePrefUtil.setStringList('savedMenuIds', state.savedMenuIds);
+    HivePrefUtil.setBool('hasIptvMenu', true);
     HivePrefUtil.setBool('sidebarExpanded', state.sidebarExpanded);
     HivePrefUtil.setBool('enableAsmrSleepMode', state.enableAsmrSleepMode);
     HivePrefUtil.setInt('asmrSleepMinutes', state.asmrSleepMinutes);
@@ -179,9 +194,10 @@ class AppSettingsController extends _$AppSettingsController {
     HivePrefUtil.setBool('enableNewWindowPlay', state.enableNewWindowPlay);
   }
 
-  Map<String, dynamic> toJson() => state.toJson();
+  Map<String, dynamic> toJson() => {...state.toJson(), 'hasIptvMenu': true};
 
   void importFromJson(Map<String, dynamic> json) {
-    update(AppSettingsModel.fromJson(json));
+    final model = AppSettingsModel.fromJson(json);
+    update(model.copyWith(savedMenuIds: _readMenuIds(model.savedMenuIds, json['hasIptvMenu'] == true)));
   }
 }

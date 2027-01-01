@@ -10,7 +10,7 @@ import 'package:pure_live/core/common/http_header_policy.dart';
 /// - Standard M3U (#EXTM3U / #EXTINF)
 /// - M3U Plus extended attributes (tvg-id, tvg-name, tvg-logo, group-title, etc.)
 /// - IptvChannel numbering through tvg-chno
-/// - Multiple URL formats (HTTP, HTTPS, RTMP, RTSP, UDP)
+/// - Multiple URL formats (HTTP, HTTPS, RTMP, RTSP, RTP, UDP)
 /// - EXTGRP inheritance and explicit group-title reset
 class M3uParser {
   static const String _extInf = '#EXTINF:';
@@ -367,7 +367,8 @@ class M3uParser {
   bool _isValidStreamUrl(String url) {
     try {
       final uri = Uri.parse(url);
-      return uri.hasScheme && const {'http', 'https', 'rtmp', 'rtsp', 'udp', 'mms'}.contains(uri.scheme);
+      return uri.hasScheme &&
+          const {'http', 'https', 'rtmp', 'rtsp', 'rtp', 'udp', 'mms'}.contains(uri.scheme.toLowerCase());
     } catch (_) {
       return false;
     }

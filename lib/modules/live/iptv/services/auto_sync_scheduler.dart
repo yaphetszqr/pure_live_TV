@@ -11,7 +11,7 @@ class AutoSyncScheduler {
   static final AutoSyncScheduler instance = AutoSyncScheduler._internal();
   AutoSyncScheduler._internal();
 
-  final IptvResourceLoadGate _hotResourcesGate = IptvResourceLoadGate();
+  final _hotResourcesGate = IptvResourceLoadGate<bool>();
 
   Future<void> checkAndExecuteAutoSync() async {
     if (!SettingsService.to.iptv.isAutoSyncEnabled.v) return;
@@ -30,13 +30,13 @@ class AutoSyncScheduler {
     }
   }
 
-  Future<void> loadHotResources() => _hotResourcesGate.run(_loadHotResources);
+  Future<bool> loadHotResources() => _hotResourcesGate.run(_loadHotResources);
 
-  Future<void> _loadHotResources() async {
+  Future<bool> _loadHotResources() {
     // The hot list's subscription URL is user-manageable in settings -> IPTV; this
     // falls back to the built-in default when no override is set.
     final iptvUrl = SettingsService.to.iptv.effectiveHotResourceUrl;
-    await IptvImportManager().importFromNetworkUrl(
+    return IptvImportManager().importFromNetworkUrl(
       iptvUrl,
       AppPathManager.iptvHotFile,
       forceUpdate: true,
@@ -49,15 +49,15 @@ class AutoSyncScheduler {
 /// Coalesces simultaneous feature-entry requests into one import without
 /// caching a failure or a completed operation forever.
 @visibleForTesting
-class IptvResourceLoadGate {
-  Future<void>? _inFlight;
+class IptvResourceLoadGate<T> {
+  Future<T>? _inFlight;
 
-  Future<void> run(Future<void> Function() operation) {
+  Future<T> run(Future<T> Function() operation) {
     final inFlight = _inFlight;
     if (inFlight != null) return inFlight;
 
-    late final Future<void> tracked;
-    tracked = Future<void>.sync(operation).whenComplete(() {
+    late final Future<T> tracked;
+    tracked = Future<T>.sync(operation).whenComplete(() {
       if (identical(_inFlight, tracked)) _inFlight = null;
     });
     _inFlight = tracked;

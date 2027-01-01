@@ -5,6 +5,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:pure_live/exports/package_export.dart';
 import 'package:pure_live/app/router/app/app_router.dart';
 import 'package:pure_live/modules/live/hot/hot_page.dart';
+import 'package:pure_live/modules/live/iptv/pages/iptv_page.dart';
 import 'package:pure_live/modules/music/music_section.dart';
 import 'package:pure_live/features/home/home_provider.dart';
 import 'package:pure_live/modules/video/video_section.dart';
@@ -150,7 +151,7 @@ class _HomePageState extends ConsumerState<HomePage> {
         return [
           for (final item in menuList)
             Padding(
-              padding: EdgeInsets.only(bottom: 20.ts(context)),
+              padding: EdgeInsets.only(bottom: (!isExpanded && menuList.length >= 8 ? 8 : 20).ts(context)),
               child: _buildAdaptiveItem(
                 ref: ref,
                 item: item,
@@ -337,6 +338,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     final cacheableTypes = [
       TvMenuType.favorite,
       TvMenuType.hot,
+      TvMenuType.iptv,
       TvMenuType.areas,
       TvMenuType.favoriteAreas,
       TvMenuType.settings,
@@ -587,6 +589,8 @@ class _HomePageState extends ConsumerState<HomePage> {
         return const FavoritePage();
       case TvMenuType.hot:
         return const HotPage();
+      case TvMenuType.iptv:
+        return const IptvPage();
       case TvMenuType.areas:
         return const AreasPage();
       case TvMenuType.favoriteAreas:

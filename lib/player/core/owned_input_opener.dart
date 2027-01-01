@@ -1,19 +1,24 @@
 import 'dart:async';
 
 import 'package:media_core_media_kit/media_core_media_kit.dart' as mk;
+import 'package:pure_live/core/utils/core_log.dart';
 
 /// One caller-owned loopback input handed to a kernel player at open time.
 ///
 /// [close] is idempotent: the opener retires a replaced lease while the
 /// facade's request teardown may close the same lease too.
 class OwnedInputLease {
-  OwnedInputLease(this.uri, {this.headers, required this.onClose});
+  OwnedInputLease(this.uri, {this.headers, this.mpvProperties, required this.onClose});
 
   final Uri uri;
 
   /// Request headers, only for a lease that falls back to a direct remote
   /// URL — a loopback relay carries its own upstream headers.
   final Map<String, String>? headers;
+
+  /// Per-open mpv properties applied before `open()` and restored to
+  /// [mpvRestoreDefaults] when a subsequent open does not set them.
+  final Map<String, String>? mpvProperties;
 
   final Future<void> Function() onClose;
 
@@ -34,8 +39,16 @@ typedef OwnedInputRecipe = Future<OwnedInputLease> Function();
 
 OwnedInputRecipe? asOwnedInputRecipe(Object? recipe) => recipe is OwnedInputRecipe ? recipe : null;
 
+/// Baseline mpv values restored when an earlier owned lease overrode them.
+const Map<String, String> _mpvPropertyBaselines = <String, String>{
+  'demuxer-lavf-probesize': '1048576',
+  'demuxer-lavf-analyzeduration': '1',
+};
+
 class _OwnedLeaseState {
   OwnedInputLease? active;
+  final Set<String> overriddenProperties = <String>{};
+  StreamSubscription<String>? errorLogSub;
 }
 
 /// Lease bookkeeping per kernel player, so a reopen on the same engine
@@ -57,6 +70,12 @@ Future<void> openOwnedInputOnKernelPlayer(dynamic player, Object recipe) async {
 
   final mkPlayer = player as mk.Player;
   final state = _ownedStates[mkPlayer] ??= _OwnedLeaseState();
+  state.errorLogSub ??= mkPlayer.stream.error.listen((message) {
+    try {
+      CoreLog.w('[mpv-owned] error: $message');
+    } catch (_) {}
+  }, onError: (Object _) {});
+
   final previous = state.active;
   state.active = null;
   if (previous != null) {
@@ -67,13 +86,29 @@ Future<void> openOwnedInputOnKernelPlayer(dynamic player, Object recipe) async {
   state.active = lease;
 
   try {
+    final platform = mkPlayer.platform as dynamic;
     if (lease.isLoopback) {
       // A loopback line must never travel through the session proxy; a
       // direct-fallback lease keeps the proxy the adapter was configured
       // with.
-      final platform = mkPlayer.platform as dynamic;
       await platform.setProperty('http-proxy', '');
     }
+
+    final overrides = lease.mpvProperties ?? const <String, String>{};
+    for (final key in state.overriddenProperties.toList()) {
+      if (!overrides.containsKey(key)) {
+        final baseline = _mpvPropertyBaselines[key];
+        if (baseline != null) {
+          await platform.setProperty(key, baseline);
+        }
+        state.overriddenProperties.remove(key);
+      }
+    }
+    for (final entry in overrides.entries) {
+      await platform.setProperty(entry.key, entry.value);
+      state.overriddenProperties.add(entry.key);
+    }
+
     await mkPlayer.open(
       mk.Media(lease.uri.toString(), httpHeaders: lease.headers),
       play: true,

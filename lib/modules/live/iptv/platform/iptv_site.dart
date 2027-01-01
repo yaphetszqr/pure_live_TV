@@ -153,7 +153,7 @@ class IptvSite implements LiveSite, LiveSiteRecordRoomResolver {
         );
       }
     }
-    return _buildLiveRoom(channel);
+    return roomFromChannel(channel);
   }
 
   @override
@@ -164,7 +164,7 @@ class IptvSite implements LiveSite, LiveSiteRecordRoomResolver {
     return getRoomDetail(room);
   }
 
-  LiveRoom _buildLiveRoom(Channel channel) {
+  LiveRoom roomFromChannel(Channel channel) {
     return LiveRoom(
       roomId: channel.id,
       title: channel.name,

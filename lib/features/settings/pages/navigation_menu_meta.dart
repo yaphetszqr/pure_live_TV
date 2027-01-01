@@ -9,10 +9,11 @@ import 'package:pure_live/services/app_settings/app_settings_model.dart';
 /// default.
 ///
 /// The three entries the mobile navigation page also has keep its labels
-/// (follows / hot / categories); the other four are TV-only destinations.
+/// (follows / hot / categories); the remaining entries are TV-only destinations.
 String navigationMenuTitle(HomeMenu menu) => switch (menu) {
   HomeMenu.favorite => i18n('favorites_title'),
   HomeMenu.hot => i18n('popular_title'),
+  HomeMenu.iptv => 'IPTV',
   HomeMenu.areas => i18n('areas_title'),
   HomeMenu.favoriteAreas => i18n('favorite_areas'),
   HomeMenu.moviePlayback => i18n('ui_link_playback'),
@@ -23,7 +24,7 @@ String navigationMenuTitle(HomeMenu menu) => switch (menu) {
 /// Second line of an entry, or null when the mobile page labels it with the bare
 /// name.
 String? navigationMenuSubtitle(HomeMenu menu) => switch (menu) {
-  HomeMenu.favorite || HomeMenu.hot || HomeMenu.areas => null,
+  HomeMenu.favorite || HomeMenu.hot || HomeMenu.areas || HomeMenu.iptv => null,
   HomeMenu.favoriteAreas => i18n('favorite_areas'),
   HomeMenu.moviePlayback => i18n('movie_playback'),
   HomeMenu.search => i18n('search'),
@@ -34,6 +35,7 @@ String? navigationMenuSubtitle(HomeMenu menu) => switch (menu) {
 IconData navigationMenuIcon(HomeMenu menu) => switch (menu) {
   HomeMenu.favorite => Icons.favorite_border,
   HomeMenu.hot => Icons.local_fire_department_outlined,
+  HomeMenu.iptv => Icons.tv_rounded,
   HomeMenu.areas => Icons.category_rounded,
   HomeMenu.favoriteAreas => Icons.collections_bookmark_outlined,
   HomeMenu.moviePlayback => Icons.movie_creation_outlined,

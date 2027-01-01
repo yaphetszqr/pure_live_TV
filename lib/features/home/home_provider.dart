@@ -81,6 +81,7 @@ enum TvMenuType {
   moviePlayback(4),
   search(5),
   history(6),
+  iptv(7),
   settings(99);
 
   final int value;
@@ -138,6 +139,12 @@ AppMenuItem? _sideMenuItem(String id, Map<String, IconData> overrides) {
       title: i18n('kilakila_hot'),
       shortTitle: i18n('menu_short_hot'),
       icon: withOverride(Icons.local_fire_department_outlined),
+    ),
+    HomeMenu.iptv => AppMenuItem(
+      index: TvMenuType.iptv.value,
+      title: 'IPTV',
+      shortTitle: 'IPTV',
+      icon: withOverride(Icons.tv_rounded),
     ),
     // Categories and followed categories are different destinations, so they
     // must not share the same grid glyph.

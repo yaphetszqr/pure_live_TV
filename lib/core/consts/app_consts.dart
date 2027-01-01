@@ -6,6 +6,7 @@ import 'package:collection/collection.dart';
 enum HomeMenu {
   favorite('favorite'),
   hot('hot'),
+  iptv('iptv'),
   areas('areas'),
   favoriteAreas('favoriteAreas'),
   moviePlayback('moviePlayback'),
