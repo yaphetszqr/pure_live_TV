@@ -2,6 +2,14 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:pure_live/exports/exports.dart';
 import 'package:pure_live/modules/live/iptv/data/database.dart' show Channel;
 
+final _followedIptvIdsProvider = Provider<Set<String>>((ref) {
+  final rooms = ref.watch(favoriteRoomControllerProvider.select((state) => state.favoriteRooms));
+  return {
+    for (final room in rooms)
+      if (room.platform == Sites.iptvSite) room.roomId,
+  };
+});
+
 class IptvChannelCard extends ConsumerWidget {
   const IptvChannelCard({
     super.key,
@@ -21,11 +29,7 @@ class IptvChannelCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = context.tvTheme;
-    final followed = ref.watch(
-      favoriteRoomControllerProvider.select(
-        (state) => state.favoriteRooms.any((room) => room.platform == Sites.iptvSite && room.roomId == channel.id),
-      ),
-    );
+    final followed = ref.watch(_followedIptvIdsProvider.select((ids) => ids.contains(channel.id)));
     final logo = normalizeNetworkImageUrl(channel.tvgLogo);
     final label = number.toString().padLeft(3, '0');
     final fallback = FittedBox(

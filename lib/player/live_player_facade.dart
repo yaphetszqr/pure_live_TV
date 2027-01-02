@@ -118,6 +118,11 @@ final class LivePlayerFacade {
   /// request. Same lifetime rule as [_sourceRelays].
   final List<MulticastRelay> _multicastRelays = <MulticastRelay>[];
 
+  /// Monotonically bumped every time [_closeSourceRelays] retires active relays
+  /// so an in-flight pre-warmed [MulticastRelay.start] closes immediately if it
+  /// completes after its batch was already retired.
+  int _relayGeneration = 0;
+
   /// Whether this request routes its loopback lines through the owned
   /// custom-input channel.
   ///
@@ -151,7 +156,12 @@ final class LivePlayerFacade {
   ///
   /// A relay that cannot start is not fatal: the source keeps its direct URL
   /// and behaves exactly as it would without this interception.
-  Future<PlayerSource> _interceptSource(PlayerSource source, List<String> lines, {required String backend}) async {
+  Future<PlayerSource> _interceptSource(
+    PlayerSource source,
+    List<String> lines, {
+    required String backend,
+    bool prewarmMulticast = false,
+  }) async {
     final url = source.uri.toString();
     final owns = _ownsLoopbackInputs(backend);
 
@@ -161,19 +171,57 @@ final class LivePlayerFacade {
 
     if (MulticastRelay.appliesTo(url)) {
       if (owns) {
+        // Pre-start the background multicast isolate for the primary line so
+        // IGMP join + PAT/PMT/Keyframe alignment overlap with controller
+        // teardown, mpv property setup, and loopback TCP connect.
+        final int relayGeneration = _relayGeneration;
+        Future<MulticastRelay>? prewarmed = prewarmMulticast ? MulticastRelay.start(url) : null;
+        if (prewarmed != null) {
+          unawaited(
+            prewarmed.then(
+              (relay) {
+                if (_disposed || relayGeneration != _relayGeneration) {
+                  unawaited(relay.close());
+                  return;
+                }
+                _multicastRelays.add(relay);
+              },
+              onError: (Object _) {},
+            ),
+          );
+        }
         return _ownedSource(source, () async {
           try {
-            final relay = await MulticastRelay.start(url);
-            _multicastRelays.add(relay);
+            final pending = prewarmed;
+            prewarmed = null;
+            final MulticastRelay relay;
+            if (pending != null) {
+              final candidate = await pending;
+              if (!candidate.isClosed) {
+                relay = candidate;
+              } else {
+                relay = await MulticastRelay.start(url);
+                _multicastRelays.add(relay);
+              }
+            } else {
+              relay = await MulticastRelay.start(url);
+              _multicastRelays.add(relay);
+            }
             return OwnedInputLease(
               relay.inputUri,
-              // 4K 50fps HEVC IPTV runs at 35-50 Mbps with PAT/PMT every ~1s
-              // and GOPs every ~2s (~10 MB). TsStartAligner delivers PAT+PMT+
-              // Keyframe at byte 0 so probing normally finishes in <50ms, while
-              // the larger ceiling prevents vid=no if alignment ever times out.
+              // TsStartAligner delivers PAT+PMT+Keyframe at byte 0, so a tight
+              // probe window prevents avformat_find_stream_info from stalling
+              // on sparse/unknown secondary PMT tracks while still covering
+              // ~0.5s of 40 Mbps 4K HEVC. Carrier LAN multicast arrives at
+              // exact 1.0x real-time with no CDN burst, so a 0.25s
+              // cache-pause-wait avoids the 3-second frame-1 stall on 4K 50fps
+              // channels without touching media_kit's demuxer-lavf-o whitelist.
               mpvProperties: const <String, String>{
-                'demuxer-lavf-probesize': '16777216',
-                'demuxer-lavf-analyzeduration': '4',
+                'demuxer-lavf-probesize': '2097152',
+                'demuxer-lavf-analyzeduration': '0.5',
+                'cache-pause-wait': '0.25',
+                'cache-pause-initial': 'no',
+                'demuxer-readahead-secs': '2',
               },
               onClose: relay.close,
             );
@@ -337,9 +385,12 @@ final class LivePlayerFacade {
   Future<List<PlayerSource>> _interceptSources(List<PlayerSource> sources, {required String backend}) async {
     final lines = sources.map((source) => source.uri.toString()).toList(growable: false);
     final intercepted = <PlayerSource>[];
+    var prewarmedMulticast = false;
 
     for (final source in sources) {
-      intercepted.add(await _interceptSource(source, lines, backend: backend));
+      final bool prewarm = !prewarmedMulticast && MulticastRelay.appliesTo(source.uri.toString());
+      if (prewarm) prewarmedMulticast = true;
+      intercepted.add(await _interceptSource(source, lines, backend: backend, prewarmMulticast: prewarm));
     }
 
     return List<PlayerSource>.unmodifiable(intercepted);
@@ -347,6 +398,7 @@ final class LivePlayerFacade {
 
   /// Retires every relay of the request being replaced, if any.
   Future<void> _closeSourceRelays() async {
+    _relayGeneration++;
     final relays = List<FlvLegacyHevcRelay>.of(_sourceRelays);
     final splicers = List<FlvSpliceRelay>.of(_spliceRelays);
     final multicasts = List<MulticastRelay>.of(_multicastRelays);
@@ -398,26 +450,27 @@ final class LivePlayerFacade {
     return preferred;
   }
 
+  /// Whether [urls] / [room] belong to an IPTV session.
+  ///
+  /// IPTV streams stay on their chosen engine (defaulting multicast to `mpv`)
+  /// and do not automatically fall back from `mpv` to `ijk`.
+  @visibleForTesting
+  static bool isIptvPlayback(List<String> urls, {LiveRoom? room}) =>
+      room?.normalizedPlatformId == 'iptv' || urls.any(MulticastRelay.appliesTo);
+
   Future<List<PlayerSource>> _refreshEngineFallbackSources(String nextEngine, List<PlayerSource> currentSources) async {
     final resolver = onEngineFallbackUrls;
-    final urls = resolver == null ? const <String>[] : await resolver(nextEngine);
-
-    if (urls.isNotEmpty) {
-      await _closeSourceRelays();
-      return _interceptSources(LiveSourceRequest.fromUrls(urls, headers: _lastHeaders).sources, backend: nextEngine);
+    if (resolver == null) {
+      return const <PlayerSource>[];
     }
 
-    // Re-intercept raw URLs when switching engines on relayed sources so the
-    // new backend gets a fresh loopback URI (or owned recipe) compatible with it.
-    if (_lastRawUrls.any(MulticastRelay.appliesTo)) {
-      await _closeSourceRelays();
-      return _interceptSources(
-        LiveSourceRequest.fromUrls(_lastRawUrls, headers: _lastHeaders).sources,
-        backend: nextEngine,
-      );
+    final urls = await resolver(nextEngine);
+    if (urls.isEmpty) {
+      return const <PlayerSource>[];
     }
 
-    return const <PlayerSource>[];
+    await _closeSourceRelays();
+    return _interceptSources(LiveSourceRequest.fromUrls(urls, headers: _lastHeaders).sources, backend: nextEngine);
   }
 
   late final LivePlaybackController _controller;
@@ -753,7 +806,7 @@ final class LivePlayerFacade {
     // referer the live site requires).
     Map<String, String> effectiveHeaders = headers;
 
-    if (headers.isEmpty && room != null && room.platform.isNotEmpty) {
+    if (headers.isEmpty && room != null && room.platform.isNotEmpty && !MulticastRelay.appliesTo(sourceUrl)) {
       effectiveHeaders = await PlaybackHeaderResolver.resolve(
         platform: room.platform,
         roomId: room.roomId,
@@ -777,6 +830,7 @@ final class LivePlayerFacade {
     // Pin the engine the user chose: the explicit preference cannot lose a
     // tie-break. Close/play ordering is the controller queue's job now.
     final startBackend = _startBackendFor(urls);
+    final bool isIptv = isIptvPlayback(urls, room: room);
 
     final request = LiveSourceRequest(
       sources: await _interceptSources(
@@ -784,6 +838,7 @@ final class LivePlayerFacade {
         backend: startBackend,
       ),
       title: room?.title,
+      allowEngineFallback: isIptv ? false : null,
     );
     if (_disposed || generation != _sessionGeneration) return;
 
@@ -955,6 +1010,7 @@ final class LivePlayerFacade {
               backend: _backendIdOf(engine),
             ),
             title: request.title,
+            allowEngineFallback: request.allowEngineFallback,
           );
           refreshed = true;
         }
@@ -967,12 +1023,14 @@ final class LivePlayerFacade {
     // engine when no fresh lines were supplied.
     if (!refreshed && _lastRawUrls.any(MulticastRelay.appliesTo)) {
       final currentTitle = request?.title;
+      final allowFallback = request?.allowEngineFallback;
       request = LiveSourceRequest(
         sources: await _interceptSources(
           LiveSourceRequest.fromUrls(_lastRawUrls, headers: _lastHeaders, title: currentTitle).sources,
           backend: _backendIdOf(engine),
         ),
         title: currentTitle,
+        allowEngineFallback: allowFallback,
       );
     }
 

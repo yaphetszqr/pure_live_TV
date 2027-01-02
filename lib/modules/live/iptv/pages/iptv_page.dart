@@ -191,6 +191,8 @@ class _ChannelBrowserState extends State<_ChannelBrowser> {
   final _site = IptvSite();
   late Map<String?, List<db.Channel>> _groups;
   late Map<String, int> _numbers;
+  final Map<String?, List<LiveRoom>> _roomsByGroup = {};
+  (String, String, String)? _roomsHeaderSignature;
 
   @override
   void initState() {
@@ -208,6 +210,7 @@ class _ChannelBrowserState extends State<_ChannelBrowser> {
   void _indexChannels() {
     _groups = {null: widget.channels};
     _numbers = {};
+    _roomsByGroup.clear();
     for (final (index, channel) in widget.channels.indexed) {
       final name = channel.groupTitle?.trim() ?? '';
       (_groups[name] ??= []).add(channel);
@@ -224,8 +227,21 @@ class _ChannelBrowserState extends State<_ChannelBrowser> {
     _ => name,
   };
 
-  void _play(List<db.Channel> channels, int index) {
-    final rooms = channels.map(_site.roomFromChannel).toList(growable: false);
+  void _play(String? groupKey, List<db.Channel> channels, int index) {
+    final iptvSettings = SettingsService.to.iptvState;
+    final sig = (
+      iptvSettings.customIptvUserAgent.trim(),
+      iptvSettings.customIptvReferer.trim(),
+      iptvSettings.customIptvCookie.trim(),
+    );
+    if (_roomsHeaderSignature != sig) {
+      _roomsByGroup.clear();
+      _roomsHeaderSignature = sig;
+    }
+    final rooms = _roomsByGroup.putIfAbsent(
+      groupKey,
+      () => _site.roomsFromChannels(channels),
+    );
     LivePlayRoute(LivePlayArgs.fromRoom(rooms[index], playlist: rooms)).push(context);
   }
 
@@ -352,7 +368,7 @@ class _ChannelBrowserState extends State<_ChannelBrowser> {
                         channel: ch,
                         number: _numbers[ch.id]!,
                         group: _label(ch.groupTitle?.trim() ?? ''),
-                        onTap: () => _play(channels, index),
+                        onTap: () => _play(current, channels, index),
                         onLongPress: () => FavOperateUtil.toggleRoomFollowDialog(context, _site.roomFromChannel(ch)),
                       );
                     },

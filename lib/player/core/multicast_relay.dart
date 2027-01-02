@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -27,27 +28,37 @@ import 'package:pure_live/core/utils/lan_address.dart';
 /// either drop the video track (`vid=no`) or emit HEVC `PPS id out of range`
 /// decoder errors that abort `mpv` and fall back to software-decoded `ijk`.
 ///
-/// Relaying through a loopback HTTP MPEG-TS stream with [TsStartAligner] solves
-/// all four engines at once: a non-blocking Dart `RawDatagramSocket` with a
-/// large receive buffer drains UDP continuously, strips RFC 3550 RTP headers,
-/// aligns the stream's very first bytes to `PAT + PMT + Keyframe`, and feeds
-/// clean `video/mp2t` over `127.0.0.1` with bounded backpressure.
+/// Running the UDP socket, [TsStartAligner], and loopback HTTP server in a
+/// dedicated background [Isolate] keeps 40–50 Mbps packet draining completely
+/// off the Flutter UI thread, and pre-joining the multicast group immediately
+/// on [start] overlaps IGMP join and keyframe alignment with player setup so
+/// the first frame appears as soon as the player connects.
 class MulticastRelay {
-  MulticastRelay._(this._server, this._target, this._secret);
+  MulticastRelay._(
+    this._port,
+    this._secret,
+    this._isolate,
+    this._workerSendPort,
+    this._mainPort,
+    this._exitPort,
+    this._closedCompleter,
+  );
 
-  static const int _flushBytes = 32 * 1024;
-  static const Duration _flushInterval = Duration(milliseconds: 25);
+  static const int _flushBytes = 16 * 1024;
+  static const Duration _flushInterval = Duration(milliseconds: 10);
   static const Duration _firstPacketTimeout = Duration(seconds: 10);
   static const Duration _alignTimeout = Duration(milliseconds: 3500);
-  static const int _maxPendingBytes = 8 * 1024 * 1024;
+  static const Duration _prewarmIdleTimeout = Duration(seconds: 10);
+  static const int _maxPreBufferBytes = 4 * 1024 * 1024;
   static const int _desiredSocketRcvBuf = 4 * 1024 * 1024;
 
-  final HttpServer _server;
-  final _MulticastTarget _target;
+  final int _port;
   final String _secret;
-  final Set<RawDatagramSocket> _sockets = <RawDatagramSocket>{};
-  final Set<Future<void>> _serving = <Future<void>>{};
-  StreamSubscription<HttpRequest>? _requests;
+  final Isolate _isolate;
+  final SendPort _workerSendPort;
+  final ReceivePort _mainPort;
+  final ReceivePort _exitPort;
+  final Completer<void> _closedCompleter;
   Future<void>? _closing;
   bool _closed = false;
 
@@ -67,7 +78,7 @@ class MulticastRelay {
   bool get isClosed => _closed;
 
   /// The loopback URI the native player should open.
-  Uri get inputUri => Uri(scheme: 'http', host: '127.0.0.1', port: _server.port, path: '/$_secret/live.ts');
+  Uri get inputUri => Uri(scheme: 'http', host: '127.0.0.1', port: _port, path: '/$_secret/live.ts');
 
   /// Whether [url] is an `rtp://` stream or an IPv4 multicast `udp://` stream
   /// this relay can serve.
@@ -126,271 +137,595 @@ class MulticastRelay {
     return preferRtp ? null : datagram;
   }
 
-  /// Binds the loopback HTTP server for [url].
+  /// Spawns the background relay isolate, binds the loopback HTTP server, and
+  /// immediately joins the UDP/multicast group to begin PAT+PMT+Keyframe
+  /// pre-alignment before the player connects.
   static Future<MulticastRelay> start(String url) async {
     final target = _parseTarget(url);
     if (target == null) {
       throw const FormatException('Expected an rtp:// or multicast udp:// input');
     }
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0, shared: false);
+
     final random = Random.secure();
     final secret = base64UrlEncode(List<int>.generate(18, (_) => random.nextInt(256))).replaceAll('=', '');
-    final relay = MulticastRelay._(server, target, secret);
-    relay._requests = server.listen((request) {
-      if (request.uri.path != relay.inputUri.path || relay._closed) {
-        unawaited(_reject(request, HttpStatus.notFound));
-        return;
+
+    final mainPort = ReceivePort();
+    final exitPort = ReceivePort();
+    final readyCompleter = Completer<(SendPort, int)>();
+    final closedCompleter = Completer<void>();
+
+    exitPort.listen((_) {
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.completeError(StateError('Multicast relay isolate exited before ready'));
       }
-      if (request.method == 'HEAD') {
-        unawaited(_replyHead(request));
-        return;
+      if (!closedCompleter.isCompleted) {
+        closedCompleter.complete();
       }
-      if (request.method != 'GET') {
-        unawaited(_reject(request, HttpStatus.methodNotAllowed));
-        return;
-      }
-      late final Future<void> serving;
-      serving = relay._serve(request).whenComplete(() => relay._serving.remove(serving));
-      relay._serving.add(serving);
     });
-    return relay;
-  }
 
-  Future<void> _serve(HttpRequest downstream) async {
-    RawDatagramSocket? socket;
-    NetworkInterface? joinedInterface;
-    var joinedGroup = false;
-    Timer? flushTimer;
-    Timer? firstPacketTimer;
-    Timer? alignTimer;
-    StreamSubscription<RawSocketEvent>? sub;
-
-    final sessionDone = Completer<void>();
-    final staging = BytesBuilder(copy: false);
-    final pendingQueue = Queue<Uint8List>();
-    final aligner = TsStartAligner();
-    final startedAt = Stopwatch()..start();
-    var firstPacketSeen = false;
-    var pendingBytes = 0;
-    var flushing = false;
-    var headersSent = false;
-    var ended = false;
-
-    void finish() {
-      if (ended) return;
-      ended = true;
-      flushTimer?.cancel();
-      firstPacketTimer?.cancel();
-      alignTimer?.cancel();
-      unawaited(sub?.cancel());
-      pendingQueue.clear();
-      pendingBytes = 0;
-      staging.clear();
-      if (socket != null) {
-        if (joinedGroup) {
-          try {
-            socket.leaveMulticast(_target.address, joinedInterface);
-          } catch (_) {
-            /* Best-effort IGMP leave during teardown. */
+    mainPort.listen((dynamic raw) {
+      if (raw is! List || raw.isEmpty) return;
+      switch (raw[0]) {
+        case 'ready':
+          if (!readyCompleter.isCompleted) {
+            readyCompleter.complete((raw[1] as SendPort, raw[2] as int));
           }
-        }
-        _sockets.remove(socket);
-        socket.close();
+        case 'ready_err':
+          if (!readyCompleter.isCompleted) {
+            readyCompleter.completeError(SocketException(raw[1].toString()));
+          }
+        case 'log':
+          final level = raw[1] as String;
+          final msg = raw[2] as String;
+          if (level == 'warn') {
+            _logWarn(msg);
+          } else {
+            _logInfo(msg);
+          }
+        case 'closed':
+          if (!closedCompleter.isCompleted) {
+            closedCompleter.complete();
+          }
       }
-      if (!sessionDone.isCompleted) sessionDone.complete();
-    }
+    });
 
-    void ensureHeaders() {
-      if (headersSent) return;
-      headersSent = true;
-      firstPacketTimer?.cancel();
-      alignTimer?.cancel();
-      downstream.response.statusCode = HttpStatus.ok;
-      downstream.response.headers.contentType = ContentType('video', 'mp2t');
-      downstream.response.headers.set('cache-control', 'no-store');
-      downstream.response.headers.set(HttpHeaders.connectionHeader, 'close');
-      downstream.response.bufferOutput = false;
-    }
-
-    void drainPending() {
-      if (ended || _closed || flushing || pendingQueue.isEmpty) return;
-      flushing = true;
-      final chunk = pendingQueue.removeFirst();
-      pendingBytes -= chunk.length;
-      try {
-        ensureHeaders();
-        downstream.response.add(chunk);
-        downstream.response.flush().then(
-          (_) {
-            flushing = false;
-            if (!ended && !_closed) {
-              drainPending();
-            }
-          },
-          onError: (_) {
-            flushing = false;
-            finish();
-          },
-        );
-      } catch (_) {
-        flushing = false;
-        finish();
-      }
-    }
-
-    void enqueueChunk(Uint8List chunk) {
-      if (ended || _closed || chunk.isEmpty) return;
-      while (pendingBytes + chunk.length > _maxPendingBytes && pendingQueue.isNotEmpty) {
-        pendingBytes -= pendingQueue.removeFirst().length;
-      }
-      pendingQueue.addLast(chunk);
-      pendingBytes += chunk.length;
-      drainPending();
-    }
-
-    void enqueueStaging() {
-      if (ended || _closed || staging.isEmpty) return;
-      final chunk = staging.takeBytes();
-      if (chunk.isEmpty) return;
-      enqueueChunk(chunk);
-    }
-
-    void emitAligned(Uint8List data, {required bool timedOut}) {
-      alignTimer?.cancel();
-      _logInfo(
-        'aligned ${_target.address.address}:${_target.port} in ${startedAt.elapsedMilliseconds}ms '
-        '(timedOut=$timedOut pat=${aligner.hasPat} pmt=${aligner.hasPmt} '
-        'vidPid=${aligner.videoPid == null ? '-' : '0x${aligner.videoPid!.toRadixString(16)}'} '
-        'stype=${aligner.videoStreamType == null ? '-' : '0x${aligner.videoStreamType!.toRadixString(16)}'} '
-        'initialBytes=${data.length})',
+    final Isolate isolate;
+    try {
+      isolate = await Isolate.spawn<List<Object?>>(
+        _multicastRelayIsolateMain,
+        <Object?>[
+          mainPort.sendPort,
+          target.address.address,
+          target.port,
+          target.isRtp,
+          target.isMulticast,
+          target.localAddr,
+          secret,
+        ],
+        onExit: exitPort.sendPort,
+        debugName: 'multicast-relay',
       );
-      if (data.isNotEmpty) {
-        enqueueChunk(data);
-      }
+    } on Object {
+      mainPort.close();
+      exitPort.close();
+      rethrow;
     }
 
     try {
-      socket = await _bindUdpSocket(_target);
-      if (_closed) {
-        socket.close();
-        return;
-      }
-      _sockets.add(socket);
-      _configureReceiveBuffer(socket);
-
-      if (_target.isMulticast) {
-        joinedInterface = await _resolveMulticastInterface(_target.localAddr);
-        try {
-          socket.joinMulticast(_target.address, joinedInterface);
-          joinedGroup = true;
-        } catch (_) {
-          // Fall back to the kernel's default route interface if the explicit
-          // interface rejected the membership request.
-          joinedInterface = null;
-          socket.joinMulticast(_target.address);
-          joinedGroup = true;
-        }
-      }
-
-      _logInfo(
-        'serve ${_target.address.address}:${_target.port} '
-        'iface=${joinedInterface?.name ?? 'default'} rtp=${_target.isRtp}',
+      final (workerSendPort, httpPort) = await readyCompleter.future.timeout(const Duration(seconds: 5));
+      return MulticastRelay._(
+        httpPort,
+        secret,
+        isolate,
+        workerSendPort,
+        mainPort,
+        exitPort,
+        closedCompleter,
       );
-
-      unawaited(downstream.response.done.then((_) => finish(), onError: (_) => finish()));
-
-      firstPacketTimer = Timer(_firstPacketTimeout, () {
-        if (!headersSent && !ended) {
-          _logWarn(
-            'first-packet timeout (${_firstPacketTimeout.inSeconds}s) '
-            'for ${_target.address.address}:${_target.port}',
-          );
-          try {
-            downstream.response.statusCode = HttpStatus.gatewayTimeout;
-          } on StateError {
-            /* Headers already sent. */
-          }
-          finish();
-        }
-      });
-
-      flushTimer = Timer.periodic(_flushInterval, (_) => enqueueStaging());
-
-      sub = socket.listen(
-        (event) {
-          if (ended || _closed) return;
-          if (event == RawSocketEvent.read) {
-            while (true) {
-              final dg = socket!.receive();
-              if (dg == null) break;
-              final payload = extractPayload(dg.data, preferRtp: _target.isRtp);
-              if (payload == null || payload.isEmpty) continue;
-
-              if (!firstPacketSeen) {
-                firstPacketSeen = true;
-                firstPacketTimer?.cancel();
-                alignTimer = Timer(_alignTimeout, () {
-                  if (!ended && !_closed && !aligner.isAligned) {
-                    emitAligned(aligner.forceFlush(), timedOut: true);
-                  }
-                });
-              }
-
-              if (!aligner.isAligned) {
-                final aligned = aligner.add(payload);
-                if (aligned != null) {
-                  emitAligned(aligned, timedOut: false);
-                }
-                continue;
-              }
-
-              staging.add(payload);
-              if (staging.length >= _flushBytes) {
-                enqueueStaging();
-              }
-            }
-          } else if (event == RawSocketEvent.closed) {
-            finish();
-          }
-        },
-        onError: (_) => finish(),
-        onDone: finish,
-      );
-
-      await sessionDone.future;
-    } catch (error) {
-      debugPrint('MulticastRelay serve error for ${_target.address.address}:${_target.port}: $error');
-      _logWarn('serve error for ${_target.address.address}:${_target.port}: $error');
-      if (!headersSent) {
-        try {
-          downstream.response.statusCode = HttpStatus.badGateway;
-        } on StateError {
-          /* Headers already sent. */
-        }
-      }
-      finish();
-    } finally {
-      finish();
-      try {
-        await downstream.response.close();
-      } on Object {
-        /* The native reader may already have gone. */
-      }
+    } on Object {
+      isolate.kill(priority: Isolate.immediate);
+      mainPort.close();
+      exitPort.close();
+      rethrow;
     }
   }
 
-  /// Closes the loopback server and every active multicast socket. Idempotent.
+  /// Closes the loopback server, every active multicast socket, and the worker
+  /// isolate. Idempotent.
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
     _closed = true;
-    for (final socket in _sockets.toList()) {
-      socket.close();
+    try {
+      _workerSendPort.send(const <Object?>['close']);
+      await _closedCompleter.future.timeout(const Duration(seconds: 2));
+    } on Object {
+      _isolate.kill(priority: Isolate.immediate);
+    } finally {
+      _mainPort.close();
+      _exitPort.close();
     }
-    _sockets.clear();
-    await _server.close(force: true);
+  }
+
+  static _MulticastTarget? _parseTarget(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || !uri.hasScheme) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'rtp' && scheme != 'udp') return null;
+
+    final host = uri.host.trim();
+    if (host.isEmpty || uri.port <= 0 || uri.port > 65535) return null;
+    final address = InternetAddress.tryParse(host);
+    if (address == null || address.type != InternetAddressType.IPv4) return null;
+
+    final multicast = isIpv4Multicast(address);
+    if (scheme == 'udp' && !multicast) return null;
+
+    final localAddr = uri.queryParameters['localaddr']?.trim();
+    return _MulticastTarget(
+      address: address,
+      port: uri.port,
+      isRtp: scheme == 'rtp',
+      isMulticast: multicast,
+      localAddr: (localAddr != null && localAddr.isNotEmpty) ? localAddr : null,
+    );
+  }
+}
+
+/// Background isolate entry point for one [MulticastRelay].
+Future<void> _multicastRelayIsolateMain(List<Object?> init) async {
+  final mainSendPort = init[0] as SendPort;
+  final target = _MulticastTarget(
+    address: InternetAddress(init[1] as String),
+    port: init[2] as int,
+    isRtp: init[3] as bool,
+    isMulticast: init[4] as bool,
+    localAddr: init[5] as String?,
+  );
+  final secret = init[6] as String;
+
+  final workerPort = ReceivePort();
+  final runner = _MulticastRelayRunner(
+    mainSendPort,
+    workerPort,
+    target,
+    secret,
+  );
+  await runner.start();
+}
+
+class _MulticastRelayRunner {
+  _MulticastRelayRunner(this._mainSendPort, this._workerPort, this._target, String secret)
+      : _expectedPath = '/$secret/live.ts';
+
+  final SendPort _mainSendPort;
+  final ReceivePort _workerPort;
+  final _MulticastTarget _target;
+  final String _expectedPath;
+
+  HttpServer? _server;
+  StreamSubscription<HttpRequest>? _requests;
+  _UdpIngestSession? _prewarmSession;
+  final Set<_UdpIngestSession> _sessions = <_UdpIngestSession>{};
+  final Set<Future<void>> _serving = <Future<void>>{};
+  Future<void>? _closing;
+  bool _closed = false;
+
+  void _logInfo(String msg) => _mainSendPort.send(<Object?>['log', 'info', msg]);
+  void _logWarn(String msg) => _mainSendPort.send(<Object?>['log', 'warn', msg]);
+
+  Future<void> start() async {
+    _workerPort.listen((dynamic raw) {
+      if (raw is List && raw.isNotEmpty && raw[0] == 'close') {
+        unawaited(_close());
+      }
+    });
+
+    try {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0, shared: false);
+      _server = server;
+
+      // Immediately pre-bind the UDP socket and join the multicast group so
+      // IGMP join + PAT/PMT/Keyframe alignment overlap with player open().
+      final prewarm = _UdpIngestSession(_target, _logInfo, _logWarn, _onSessionEnded);
+      _sessions.add(prewarm);
+      try {
+        await prewarm.startPrewarm();
+        if (!_closed && !prewarm.ended) {
+          _prewarmSession = prewarm;
+        }
+      } catch (error) {
+        _sessions.remove(prewarm);
+        prewarm.close();
+        _logWarn('prewarm failed for ${_target.address.address}:${_target.port}: $error');
+      }
+
+      _requests = server.listen((request) {
+        if (request.uri.path != _expectedPath || _closed) {
+          unawaited(_reject(request, HttpStatus.notFound));
+          return;
+        }
+        if (request.method == 'HEAD') {
+          unawaited(_replyHead(request));
+          return;
+        }
+        if (request.method != 'GET') {
+          unawaited(_reject(request, HttpStatus.methodNotAllowed));
+          return;
+        }
+        late final Future<void> serving;
+        serving = _serve(request).whenComplete(() => _serving.remove(serving));
+        _serving.add(serving);
+      });
+
+      _mainSendPort.send(<Object?>['ready', _workerPort.sendPort, server.port]);
+    } on Object catch (error) {
+      _mainSendPort.send(<Object?>['ready_err', '$error']);
+      await _close();
+    }
+  }
+
+  void _onSessionEnded(_UdpIngestSession session) {
+    _sessions.remove(session);
+    if (identical(_prewarmSession, session)) {
+      _prewarmSession = null;
+    }
+  }
+
+  Future<void> _serve(HttpRequest downstream) async {
+    final _UdpIngestSession session;
+    final prewarm = _prewarmSession;
+    if (prewarm != null && !prewarm.ended) {
+      _prewarmSession = null;
+      session = prewarm;
+    } else {
+      session = _UdpIngestSession(_target, _logInfo, _logWarn, _onSessionEnded);
+      _sessions.add(session);
+    }
+
+    await session.attachDownstream(downstream);
+  }
+
+  Future<void> _close() => _closing ??= _closeImpl();
+
+  Future<void> _closeImpl() async {
+    _closed = true;
+    _prewarmSession = null;
+    for (final session in _sessions.toList()) {
+      session.close();
+    }
+    _sessions.clear();
+    await _server?.close(force: true);
     await _requests?.cancel();
     await Future.wait(_serving.toList());
+    _mainSendPort.send(const <Object?>['closed']);
+    _workerPort.close();
+  }
+
+  static Future<void> _replyHead(HttpRequest request) async {
+    try {
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers.contentType = ContentType('video', 'mp2t');
+      request.response.headers.set('cache-control', 'no-store');
+      await request.response.close();
+    } on Object {
+      /* Peer closed its request. */
+    }
+  }
+
+  static Future<void> _reject(HttpRequest request, int status) async {
+    try {
+      request.response.statusCode = status;
+      await request.response.close();
+    } on Object {
+      /* Peer closed its request. */
+    }
+  }
+}
+
+/// One UDP/multicast ingest session that can begin draining and aligning before
+/// an HTTP client connects (pre-warm), then attach seamlessly to [HttpRequest].
+class _UdpIngestSession {
+  _UdpIngestSession(this._target, this._logInfo, this._logWarn, this._onEnded);
+
+  final _MulticastTarget _target;
+  final void Function(String) _logInfo;
+  final void Function(String) _logWarn;
+  final void Function(_UdpIngestSession) _onEnded;
+
+  final TsStartAligner _aligner = TsStartAligner();
+  final BytesBuilder _staging = BytesBuilder(copy: false);
+  final Queue<Uint8List> _preBuffer = Queue<Uint8List>();
+  final Stopwatch _startedAt = Stopwatch();
+  final Completer<void> _done = Completer<void>();
+
+  RawDatagramSocket? _socket;
+  NetworkInterface? _joinedInterface;
+  StreamSubscription<RawSocketEvent>? _sub;
+  Timer? _flushTimer;
+  Timer? _firstPacketTimer;
+  Timer? _alignTimer;
+  Timer? _idleTimer;
+
+  HttpRequest? _downstream;
+  Stopwatch? _attachedAt;
+  int _preBufferBytes = 0;
+  bool _started = false;
+  bool _prewarmed = false;
+  bool _joinedGroup = false;
+  bool _firstPacketSeen = false;
+  bool _headersSent = false;
+  bool _ended = false;
+
+  bool get ended => _ended;
+
+  Future<void> startPrewarm() async {
+    _prewarmed = true;
+    await _ensureStarted();
+    if (_ended) return;
+    _idleTimer = Timer(MulticastRelay._prewarmIdleTimeout, () {
+      if (_downstream == null && !_ended) {
+        close();
+      }
+    });
+  }
+
+  Future<void> attachDownstream(HttpRequest downstream) async {
+    _downstream = downstream;
+    _attachedAt = Stopwatch()..start();
+    _idleTimer?.cancel();
+    _idleTimer = null;
+
+    try {
+      if (!_started) {
+        await _ensureStarted();
+      }
+      if (_ended) {
+        await _finishHttp(downstream, statusOnNoHeaders: HttpStatus.badGateway);
+        return;
+      }
+
+      unawaited(downstream.response.done.then((_) => close(), onError: (_) => close()));
+
+      // Arm first-packet timeout if no UDP datagram has arrived yet.
+      if (!_firstPacketSeen) {
+        _firstPacketTimer ??= Timer(MulticastRelay._firstPacketTimeout, () {
+          if (!_headersSent && !_ended) {
+            _logWarn(
+              'first-packet timeout (${MulticastRelay._firstPacketTimeout.inSeconds}s) '
+              'for ${_target.address.address}:${_target.port}',
+            );
+            try {
+              downstream.response.statusCode = HttpStatus.gatewayTimeout;
+            } on StateError {
+              /* Headers already sent. */
+            }
+            close();
+          }
+        });
+      }
+
+      // If pre-warming already aligned PAT+PMT+Keyframe (plus live GOP packets),
+      // immediately burst them to the player with 0ms wait.
+      if (_aligner.isAligned) {
+        _flushPreBufferToDownstream();
+      }
+
+      await _done.future;
+    } catch (error) {
+      _logWarn('serve error for ${_target.address.address}:${_target.port}: $error');
+      close();
+    } finally {
+      close();
+      await _finishHttp(downstream, statusOnNoHeaders: HttpStatus.badGateway);
+    }
+  }
+
+  Future<void> _ensureStarted() async {
+    if (_started || _ended) return;
+    _started = true;
+    _startedAt.start();
+
+    final socket = await _bindUdpSocket(_target);
+    if (_ended) {
+      socket.close();
+      return;
+    }
+    _socket = socket;
+    _configureReceiveBuffer(socket);
+
+    if (_target.isMulticast) {
+      _joinedInterface = await _resolveMulticastInterface(_target.localAddr);
+      try {
+        socket.joinMulticast(_target.address, _joinedInterface);
+        _joinedGroup = true;
+      } catch (_) {
+        _joinedInterface = null;
+        socket.joinMulticast(_target.address);
+        _joinedGroup = true;
+      }
+    }
+
+    _logInfo(
+      'serve ${_target.address.address}:${_target.port} '
+      'iface=${_joinedInterface?.name ?? 'default'} rtp=${_target.isRtp} prewarm=$_prewarmed',
+    );
+
+    _flushTimer = Timer.periodic(MulticastRelay._flushInterval, (_) => _flushStaging());
+
+    _sub = socket.listen(
+      (event) {
+        if (_ended) return;
+        if (event == RawSocketEvent.read) {
+          while (true) {
+            final dg = _socket?.receive();
+            if (dg == null) break;
+            final payload = MulticastRelay.extractPayload(dg.data, preferRtp: _target.isRtp);
+            if (payload == null || payload.isEmpty) continue;
+
+            if (!_firstPacketSeen) {
+              _firstPacketSeen = true;
+              _firstPacketTimer?.cancel();
+              _firstPacketTimer = null;
+              _alignTimer = Timer(MulticastRelay._alignTimeout, () {
+                if (!_ended && !_aligner.isAligned) {
+                  _emitAligned(_aligner.forceFlush(), timedOut: true);
+                }
+              });
+            }
+
+            if (!_aligner.isAligned) {
+              final aligned = _aligner.add(payload);
+              if (aligned != null) {
+                _emitAligned(aligned, timedOut: false);
+              }
+              continue;
+            }
+
+            _staging.add(payload);
+            if (_staging.length >= MulticastRelay._flushBytes) {
+              _flushStaging();
+            }
+          }
+        } else if (event == RawSocketEvent.closed) {
+          close();
+        }
+      },
+      onError: (_) => close(),
+      onDone: close,
+    );
+  }
+
+  void _emitAligned(Uint8List data, {required bool timedOut}) {
+    _alignTimer?.cancel();
+    _alignTimer = null;
+    final waitAfterGetMs = _attachedAt?.elapsedMilliseconds;
+    _logInfo(
+      'aligned ${_target.address.address}:${_target.port} in ${_startedAt.elapsedMilliseconds}ms '
+      '(waitAfterGet=${waitAfterGetMs == null ? 'prewarm' : '${waitAfterGetMs}ms'} '
+      'timedOut=$timedOut pat=${_aligner.hasPat} pmt=${_aligner.hasPmt} '
+      'vidPid=${_aligner.videoPid == null ? '-' : '0x${_aligner.videoPid!.toRadixString(16)}'} '
+      'stype=${_aligner.videoStreamType == null ? '-' : '0x${_aligner.videoStreamType!.toRadixString(16)}'} '
+      'streams=${_aligner.pmtStreamsSummary} '
+      'initialBytes=${data.length})',
+    );
+    if (data.isNotEmpty) {
+      _deliverChunk(data);
+    }
+  }
+
+  void _flushStaging() {
+    if (_ended || _staging.isEmpty) return;
+    final chunk = _staging.takeBytes();
+    if (chunk.isNotEmpty) {
+      _deliverChunk(chunk);
+    }
+  }
+
+  void _deliverChunk(Uint8List chunk) {
+    if (_ended || chunk.isEmpty) return;
+    final downstream = _downstream;
+    if (downstream == null) {
+      // Pre-warm buffer before the player's HTTP GET arrives: if the buffer
+      // fills before a client connects, drop the stale GOP and re-align on the
+      // next fresh keyframe rather than trimming the opening PAT+PMT+Keyframe.
+      if (_preBufferBytes + chunk.length > MulticastRelay._maxPreBufferBytes) {
+        _preBuffer.clear();
+        _preBufferBytes = 0;
+        _staging.clear();
+        _aligner.resetForNextKeyframe();
+        return;
+      }
+      _preBuffer.addLast(chunk);
+      _preBufferBytes += chunk.length;
+      return;
+    }
+
+    _writeToDownstream(downstream, chunk);
+  }
+
+  void _flushPreBufferToDownstream() {
+    final downstream = _downstream;
+    if (downstream == null || _ended) return;
+    final flushedBytes = _preBufferBytes + _staging.length;
+    if (flushedBytes > 0) {
+      _logInfo(
+        'prewarm burst ${_target.address.address}:${_target.port} '
+        'bytes=$flushedBytes after ${_startedAt.elapsedMilliseconds}ms',
+      );
+    }
+    while (_preBuffer.isNotEmpty && !_ended) {
+      final chunk = _preBuffer.removeFirst();
+      _preBufferBytes -= chunk.length;
+      _writeToDownstream(downstream, chunk);
+    }
+    _flushStaging();
+  }
+
+  void _ensureHeaders(HttpRequest downstream) {
+    if (_headersSent) return;
+    _headersSent = true;
+    _firstPacketTimer?.cancel();
+    _firstPacketTimer = null;
+    _alignTimer?.cancel();
+    _alignTimer = null;
+    downstream.response.statusCode = HttpStatus.ok;
+    downstream.response.headers.contentType = ContentType('video', 'mp2t');
+    downstream.response.headers.set('cache-control', 'no-store');
+    downstream.response.headers.set(HttpHeaders.connectionHeader, 'close');
+    downstream.response.bufferOutput = false;
+  }
+
+  void _writeToDownstream(HttpRequest downstream, Uint8List chunk) {
+    if (_ended || chunk.isEmpty) return;
+    try {
+      _ensureHeaders(downstream);
+      downstream.response.add(chunk);
+    } on Object {
+      close();
+    }
+  }
+
+  Future<void> _finishHttp(HttpRequest downstream, {required int statusOnNoHeaders}) async {
+    if (!_headersSent) {
+      try {
+        downstream.response.statusCode = statusOnNoHeaders;
+      } on StateError {
+        /* Headers already sent. */
+      }
+    }
+    try {
+      await downstream.response.close();
+    } on Object {
+      /* The native reader may already have gone. */
+    }
+  }
+
+  void close() {
+    if (_ended) return;
+    _ended = true;
+    _flushTimer?.cancel();
+    _firstPacketTimer?.cancel();
+    _alignTimer?.cancel();
+    _idleTimer?.cancel();
+    unawaited(_sub?.cancel());
+    _preBuffer.clear();
+    _preBufferBytes = 0;
+    _staging.clear();
+    final socket = _socket;
+    _socket = null;
+    if (socket != null) {
+      if (_joinedGroup) {
+        try {
+          socket.leaveMulticast(_target.address, _joinedInterface);
+        } catch (_) {
+          /* Best-effort IGMP leave during teardown. */
+        }
+      }
+      socket.close();
+    }
+    _onEnded(this);
+    if (!_done.isCompleted) _done.complete();
   }
 
   static Future<RawDatagramSocket> _bindUdpSocket(_MulticastTarget target) async {
@@ -422,7 +757,9 @@ class MulticastRelay {
         : (Platform.isMacOS || Platform.isIOS || Platform.isWindows ? 0x1002 : null);
     if (opt == null) return;
     try {
-      socket.setRawOption(RawSocketOption.fromInt(RawSocketOption.levelSocket, opt, _desiredSocketRcvBuf));
+      socket.setRawOption(
+        RawSocketOption.fromInt(RawSocketOption.levelSocket, opt, MulticastRelay._desiredSocketRcvBuf),
+      );
     } catch (_) {
       /* Kernel clamps or ignores unsupported buffer hints; best effort only. */
     }
@@ -453,50 +790,6 @@ class MulticastRelay {
     }
     return null;
   }
-
-  static _MulticastTarget? _parseTarget(String url) {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || !uri.hasScheme) return null;
-    final scheme = uri.scheme.toLowerCase();
-    if (scheme != 'rtp' && scheme != 'udp') return null;
-
-    final host = uri.host.trim();
-    if (host.isEmpty || uri.port <= 0 || uri.port > 65535) return null;
-    final address = InternetAddress.tryParse(host);
-    if (address == null || address.type != InternetAddressType.IPv4) return null;
-
-    final multicast = isIpv4Multicast(address);
-    if (scheme == 'udp' && !multicast) return null;
-
-    final localAddr = uri.queryParameters['localaddr']?.trim();
-    return _MulticastTarget(
-      address: address,
-      port: uri.port,
-      isRtp: scheme == 'rtp',
-      isMulticast: multicast,
-      localAddr: (localAddr != null && localAddr.isNotEmpty) ? localAddr : null,
-    );
-  }
-
-  static Future<void> _replyHead(HttpRequest request) async {
-    try {
-      request.response.statusCode = HttpStatus.ok;
-      request.response.headers.contentType = ContentType('video', 'mp2t');
-      request.response.headers.set('cache-control', 'no-store');
-      await request.response.close();
-    } on Object {
-      /* Peer closed its request. */
-    }
-  }
-
-  static Future<void> _reject(HttpRequest request, int status) async {
-    try {
-      request.response.statusCode = status;
-      await request.response.close();
-    } on Object {
-      /* Peer closed its request. */
-    }
-  }
 }
 
 /// Aligns the start of a live MPEG-TS byte stream to `PAT + PMT + Keyframe`.
@@ -520,6 +813,7 @@ class TsStartAligner {
   Uint8List? _pmtPacket;
   int? _videoPid;
   int? _videoStreamType;
+  String _pmtStreamsSummary = '-';
   final Map<int, Uint8List> _candidatePmts = <int, Uint8List>{};
 
   int? _gopPid;
@@ -530,6 +824,7 @@ class TsStartAligner {
   bool get hasPmt => _pmtPacket != null;
   int? get videoPid => _videoPid;
   int? get videoStreamType => _videoStreamType;
+  String get pmtStreamsSummary => _pmtStreamsSummary;
 
   /// Consumes one payload (one or more 188-byte MPEG-TS packets).
   ///
@@ -572,7 +867,7 @@ class TsStartAligner {
       if (pid == 0x0000 && pusi && payloadStart < packetEnd) {
         final parsedPmtPid = _parsePat(payload, payloadStart, packetEnd);
         if (parsedPmtPid != null) {
-          _patPacket = Uint8List.fromList(payload.sublist(offset, packetEnd));
+          _patPacket = Uint8List.sublistView(payload, offset, packetEnd);
           _pmtPid = parsedPmtPid;
           if (_pmtPacket == null) {
             final cachedPmt = _candidatePmts[parsedPmtPid];
@@ -586,14 +881,14 @@ class TsStartAligner {
       else if (pusi && payloadStart < packetEnd) {
         if (_pmtPid != null && pid == _pmtPid) {
           if (_looksLikePmt(payload, payloadStart, packetEnd)) {
-            _adoptPmt(Uint8List.fromList(payload.sublist(offset, packetEnd)), 0);
+            _adoptPmt(Uint8List.sublistView(payload, offset, packetEnd), 0);
           }
         } else if (_pmtPid == null &&
             pid >= 0x0020 &&
             pid < 0x1FFF &&
             _candidatePmts.length < _maxCandidatePmts &&
             _looksLikePmt(payload, payloadStart, packetEnd)) {
-          _candidatePmts[pid] = Uint8List.fromList(payload.sublist(offset, packetEnd));
+          _candidatePmts[pid] = Uint8List.sublistView(payload, offset, packetEnd);
         }
       }
 
@@ -602,7 +897,9 @@ class TsStartAligner {
       if (pusi && payloadStart < packetEnd) {
         final bool isKeyframe = isKnownVideo
             ? (rai || _isCodecRandomAccess(payload, payloadStart, packetEnd, _videoStreamType!))
-            : (_pmtPacket == null && _isPrePmtVideoKeyframe(payload, payloadStart, packetEnd));
+            : (_pmtPacket == null &&
+                  ((rai && _pesVideoEsStart(payload, payloadStart, packetEnd) != null) ||
+                      _isPrePmtVideoKeyframe(payload, payloadStart, packetEnd)));
         if (isKeyframe) {
           if (_patPacket != null && _pmtPacket != null && isKnownVideo) {
             return _finish(remainingTail: Uint8List.sublistView(payload, offset));
@@ -611,7 +908,7 @@ class TsStartAligner {
           // so we can flush immediately once PAT+PMT arrive.
           _gopPid = pid;
           _gopBuffer.clear();
-          _gopBuffer.add(Uint8List.fromList(payload.sublist(offset, packetEnd)));
+          _gopBuffer.add(Uint8List.sublistView(payload, offset, packetEnd));
           continue;
         }
       }
@@ -619,7 +916,7 @@ class TsStartAligner {
       // Append subsequent packets to the pre-PAT rolling GOP buffer if active.
       if (_gopPid != null) {
         if (_gopBuffer.length + _tsPacketSize <= _maxGopBufferBytes) {
-          _gopBuffer.add(Uint8List.fromList(payload.sublist(offset, packetEnd)));
+          _gopBuffer.add(Uint8List.sublistView(payload, offset, packetEnd));
         } else {
           _gopPid = null;
           _gopBuffer.clear();
@@ -643,6 +940,14 @@ class TsStartAligner {
     }
 
     return null;
+  }
+
+  /// Re-arms keyframe alignment while preserving the already-parsed PAT/PMT,
+  /// used if a pre-warm buffer overflows before any HTTP client connects so
+  /// byte 0 still begins at `PAT + PMT + Keyframe` at the live edge.
+  void resetForNextKeyframe() {
+    _aligned = false;
+    _clearBuffers();
   }
 
   /// Ends alignment early (on timeout) and returns whatever `PAT + PMT + GOP`
@@ -680,9 +985,19 @@ class TsStartAligner {
     if (payloadStart >= packetEnd) return;
 
     _pmtPacket = pmtPacket;
-    final video = _parsePmtVideoStream(pmtPacket, payloadStart, packetEnd);
-    _videoPid = video?.$1;
-    _videoStreamType = video?.$2;
+    final streams = _parsePmtStreams(pmtPacket, payloadStart, packetEnd);
+    _pmtStreamsSummary = streams.isEmpty
+        ? '-'
+        : '[${streams.map((s) => '0x${s.$2.toRadixString(16)}@0x${s.$1.toRadixString(16)}').join(',')}]';
+    for (final (esPid, streamType) in streams) {
+      if (_isVideoStreamType(streamType)) {
+        _videoPid = esPid;
+        _videoStreamType = streamType;
+        return;
+      }
+    }
+    _videoPid = null;
+    _videoStreamType = null;
   }
 
   static int? _parsePat(Uint8List buf, int payloadStart, int packetEnd) {
@@ -711,25 +1026,24 @@ class TsStartAligner {
     return buf[secStart] == 0x02 && (buf[secStart + 1] & 0x80) != 0;
   }
 
-  static (int, int)? _parsePmtVideoStream(Uint8List buf, int payloadStart, int packetEnd) {
+  static List<(int, int)> _parsePmtStreams(Uint8List buf, int payloadStart, int packetEnd) {
     final ptr = buf[payloadStart];
     final secStart = payloadStart + 1 + ptr;
-    if (secStart + 12 > packetEnd) return null;
-    if (buf[secStart] != 0x02) return null;
+    if (secStart + 12 > packetEnd) return const <(int, int)>[];
+    if (buf[secStart] != 0x02) return const <(int, int)>[];
     final secLen = ((buf[secStart + 1] & 0x0F) << 8) | buf[secStart + 2];
     final progInfoLen = ((buf[secStart + 10] & 0x0F) << 8) | buf[secStart + 11];
     final end = min(packetEnd, secStart + 3 + secLen - 4);
     var pos = secStart + 12 + progInfoLen;
+    final result = <(int, int)>[];
     while (pos + 5 <= end) {
       final streamType = buf[pos];
       final esPid = ((buf[pos + 1] & 0x1F) << 8) | buf[pos + 2];
       final esInfoLen = ((buf[pos + 3] & 0x0F) << 8) | buf[pos + 4];
-      if (_isVideoStreamType(streamType)) {
-        return (esPid, streamType);
-      }
+      result.add((esPid, streamType));
       pos += 5 + esInfoLen;
     }
-    return null;
+    return result;
   }
 
   static bool _isVideoStreamType(int streamType) {

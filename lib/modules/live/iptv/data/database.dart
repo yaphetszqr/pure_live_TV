@@ -87,6 +87,12 @@ class AppDatabase extends _$AppDatabase {
       // Otherwise an interrupted open could replay conversion of orphaned IDs.
       await customStatement('PRAGMA user_version = $to');
     }),
+    beforeOpen: (details) async {
+      await customStatement(
+        'CREATE INDEX IF NOT EXISTS idx_channels_provider_visible '
+        'ON channels (provider_id, hidden, sort_order)',
+      );
+    },
   );
 
   // --- Provider queries ---

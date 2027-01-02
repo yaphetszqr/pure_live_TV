@@ -31,20 +31,32 @@ class IptvSite implements LiveSite, LiveSiteRecordRoomResolver {
     };
   }
 
-  /// Global IPTV request headers under the channel's own directives: a channel
-  /// that carries its own UA/Referer/Cookie keeps them; a channel with none
-  /// still plays with the configured ones instead of bare defaults.
-  static Map<String, String> _channelHeaders(Map<String, String>? channelHeaders) {
+  static Map<String, String> _globalHeaders() {
     final settings = SettingsService.to.iptvState;
     final customUa = settings.customIptvUserAgent.trim();
     final referer = settings.customIptvReferer.trim();
     final cookie = settings.customIptvCookie.trim();
+    if (customUa.isEmpty && referer.isEmpty && cookie.isEmpty) {
+      return const <String, String>{};
+    }
     return Map.unmodifiable(<String, String>{
       if (customUa.isNotEmpty) 'user-agent': customUa,
       if (referer.isNotEmpty) 'referer': referer,
       if (cookie.isNotEmpty) 'cookie': cookie,
-      ...?channelHeaders,
     });
+  }
+
+  /// Global IPTV request headers under the channel's own directives: a channel
+  /// that carries its own UA/Referer/Cookie keeps them; a channel with none
+  /// still plays with the configured ones instead of bare defaults.
+  static Map<String, String> _channelHeaders(
+    Map<String, String>? channelHeaders, {
+    Map<String, String>? baseHeaders,
+  }) {
+    final base = baseHeaders ?? _globalHeaders();
+    if (channelHeaders == null || channelHeaders.isEmpty) return base;
+    if (base.isEmpty) return Map.unmodifiable(channelHeaders);
+    return Map.unmodifiable(<String, String>{...base, ...channelHeaders});
   }
 
   @override
@@ -164,7 +176,10 @@ class IptvSite implements LiveSite, LiveSiteRecordRoomResolver {
     return getRoomDetail(room);
   }
 
-  LiveRoom roomFromChannel(Channel channel) {
+  LiveRoom roomFromChannel(Channel channel, {Map<String, String>? baseHeaders}) {
+    final String? rawHeaders = channel.httpHeadersJson;
+    final Map<String, String>? decodedHeaders =
+        (rawHeaders == null || rawHeaders.isEmpty) ? null : HttpHeaderPolicy.decode(rawHeaders);
     return LiveRoom(
       roomId: channel.id,
       title: channel.name,
@@ -182,8 +197,15 @@ class IptvSite implements LiveSite, LiveSiteRecordRoomResolver {
       catchUpSource: channel.catchupSource,
       catchUpDays: channel.catchupDays,
       catchUpCorrectionHours: channel.catchupCorrectionHours,
-      httpHeaders: _channelHeaders(HttpHeaderPolicy.decode(channel.httpHeadersJson)),
+      httpHeaders: _channelHeaders(decodedHeaders, baseHeaders: baseHeaders),
     );
+  }
+
+  /// Converts a channel list to [LiveRoom]s while reading the global IPTV
+  /// header preferences only once.
+  List<LiveRoom> roomsFromChannels(Iterable<Channel> channels) {
+    final base = _globalHeaders();
+    return [for (final channel in channels) roomFromChannel(channel, baseHeaders: base)];
   }
 
   // =========================================================

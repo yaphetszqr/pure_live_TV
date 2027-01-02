@@ -43,6 +43,9 @@ OwnedInputRecipe? asOwnedInputRecipe(Object? recipe) => recipe is OwnedInputReci
 const Map<String, String> _mpvPropertyBaselines = <String, String>{
   'demuxer-lavf-probesize': '1048576',
   'demuxer-lavf-analyzeduration': '1',
+  'cache-pause-wait': '3',
+  'cache-pause-initial': 'no',
+  'demuxer-readahead-secs': '10',
 };
 
 class _OwnedLeaseState {

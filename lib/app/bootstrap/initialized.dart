@@ -72,6 +72,9 @@ class AppInitializer {
     // player exists.
     unawaited(GlobalPlayerService.instance.loadPlatformProvider());
     unawaited(NativeVideoOutput.probeHcppSupport());
+    // Warm the IPTV Drift database isolate in the background so switching to
+    // IPTV or opening an IPTV favourite does not wait on cold isolate startup.
+    unawaited(DbService.to.db.getAllProviders().then<void>((_) {}, onError: (Object _) {}));
 
     // Danmaku sockets reuse the proxy policy configured for API and image traffic.
     configureWebSocketProxyRouting(ApiProxyPolicy.directiveFor);

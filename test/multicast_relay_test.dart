@@ -3,9 +3,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pure_live/core/models/live_room/live_room.dart';
 import 'package:pure_live/modules/live/iptv/parsers/m3u_parser.dart';
 import 'package:pure_live/modules/live/iptv/parsers/txt_parser.dart';
 import 'package:pure_live/player/core/multicast_relay.dart';
+import 'package:pure_live/player/live_player_facade.dart';
 
 Uint8List _makeTsPacket(int seed, {int pid = 0x121, bool pusi = false}) {
   final pkt = Uint8List(188);
@@ -296,6 +298,64 @@ CCTV1综合,rtp://233.50.201.118:5140
       expect(flushed.sublist(0, 188), equals(pat));
       expect(flushed.sublist(188, 376), equals(pmt));
     });
+
+    test('resetForNextKeyframe preserves PAT+PMT and re-aligns cleanly on the next keyframe', () {
+      final aligner = TsStartAligner();
+      final pat = _makePatPacket();
+      final pmt = _makePmtPacket(streams: [(0x24, 0x121), (0x0F, 0x122)]);
+      final key1 = _makeVideoPesPacket(
+        0x121,
+        [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01],
+        cc: 1,
+      );
+      final nonIdr = _makeVideoPesPacket(0x121, [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xAA], cc: 2);
+      final key2 = _makeVideoPesPacket(
+        0x121,
+        [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x02],
+        cc: 3,
+      );
+
+      expect(aligner.add(pat), isNull);
+      expect(aligner.add(pmt), isNull);
+      expect(aligner.add(key1), isNotNull);
+      expect(aligner.isAligned, isTrue);
+
+      aligner.resetForNextKeyframe();
+      expect(aligner.isAligned, isFalse);
+      expect(aligner.hasPat, isTrue);
+      expect(aligner.hasPmt, isTrue);
+      expect(aligner.add(nonIdr), isNull);
+
+      final out = aligner.add(key2);
+      expect(out, isNotNull);
+      expect(aligner.isAligned, isTrue);
+      expect(out!.sublist(0, 188), equals(pat));
+      expect(out.sublist(188, 376), equals(pmt));
+      expect(out.sublist(376, 564), equals(key2));
+    });
+  });
+
+  group('IPTV engine fallback policy', () {
+    test('identifies IPTV rooms and multicast URLs to disable mpv->ijk engine fallback', () {
+      expect(
+        LivePlayerFacade.isIptvPlayback(
+          const ['http://192.168.1.250:4022/rtp/233.50.202.110:5140'],
+          room: const LiveRoom(platform: 'iptv', roomId: 'cctv4k'),
+        ),
+        isTrue,
+      );
+      expect(
+        LivePlayerFacade.isIptvPlayback(const ['rtp://233.50.202.110:5140']),
+        isTrue,
+      );
+      expect(
+        LivePlayerFacade.isIptvPlayback(
+          const ['https://example.com/live/room.flv'],
+          room: const LiveRoom(platform: 'douyu', roomId: '6657'),
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('MulticastRelay end-to-end loopback streaming', () {
@@ -356,6 +416,71 @@ CCTV1综合,rtp://233.50.201.118:5140
         });
 
         await gotAll.future.timeout(const Duration(seconds: 3));
+        await sub.cancel();
+
+        expect(received.toBytes().sublist(0, expected.length), equals(expected.toBytes()));
+      } finally {
+        client.close(force: true);
+        sender.close();
+        await relay.close();
+      }
+    });
+
+    test('pre-warms UDP ingest before HTTP GET and bursts aligned PAT+PMT+Keyframe immediately', () async {
+      final probe = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = probe.port;
+      probe.close();
+
+      final relay = await MulticastRelay.start('rtp://127.0.0.1:$port');
+      final sender = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final client = HttpClient();
+      try {
+        final junk = _makeVideoPesPacket(0x121, [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xBB]);
+        final pat = _makePatPacket();
+        final pmt = _makePmtPacket(streams: [(0x24, 0x121), (0x0F, 0x122)]);
+        final keyframe = _makeVideoPesPacket(
+          0x121,
+          [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01],
+          cc: 1,
+        );
+        final tail = _makeTsPacket(88, pid: 0x122);
+
+        final expected = BytesBuilder()
+          ..add(pat)
+          ..add(pmt)
+          ..add(keyframe)
+          ..add(tail);
+
+        // Transmit RTP packets BEFORE any HTTP client connects — the background
+        // isolate must already be listening and aligning them.
+        for (final ts in [junk, pat, pmt, keyframe, tail]) {
+          sender.send(_wrapRtp(ts), InternetAddress.loopbackIPv4, port);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        // HEAD probe must not consume the pre-warmed buffer.
+        final headReq = await client.headUrl(relay.inputUri);
+        final headResp = await headReq.close();
+        expect(headResp.statusCode, HttpStatus.ok);
+        await headResp.drain<void>();
+
+        // Now connect GET with zero additional packets sent: must receive the
+        // pre-aligned burst immediately.
+        final getReq = await client.getUrl(relay.inputUri);
+        final resp = await getReq.close().timeout(const Duration(seconds: 2));
+        expect(resp.statusCode, HttpStatus.ok);
+
+        final received = BytesBuilder();
+        final gotAll = Completer<void>();
+        late final StreamSubscription<List<int>> sub;
+        sub = resp.listen((chunk) {
+          received.add(chunk);
+          if (received.length >= expected.length && !gotAll.isCompleted) {
+            gotAll.complete();
+          }
+        });
+
+        await gotAll.future.timeout(const Duration(seconds: 2));
         await sub.cancel();
 
         expect(received.toBytes().sublist(0, expected.length), equals(expected.toBytes()));
